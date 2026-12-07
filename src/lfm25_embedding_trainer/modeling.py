@@ -103,10 +103,16 @@ def _patch_shortconv_seq_idx(model: Any) -> bool:
     """Adapt Liquid's pinned non-causal short-conv patch to Transformers 5.x.
 
     LFM2.5 checkpoints replace ``Lfm2ShortConv.slow_forward`` with a pinned
-    implementation that predates the Transformers 5.x ``seq_idx`` argument.
-    LFM3 ships its own ``Lfm3ShortConv``, whose forward already accepts
-    ``seq_idx`` and has no ``slow_forward`` to adapt, so those modules are
-    left untouched and a checkpoint without short convolution is not an error.
+    implementation that predates the Transformers 5.x ``seq_idx`` argument, and
+    Transformers 5.24+ renames ``past_key_values`` to ``cache``. The wrapper
+    accepts both new-API keywords: ``seq_idx`` is forwarded only when the
+    pinned signature consumes it, and ``cache`` is forwarded as
+    ``past_key_values`` when that parameter exists or dropped when the pinned
+    code consumes neither spelling. Saved checkpoints reload with the shipped
+    ``seq_idx`` shim, so the wrapper also covers those signatures. LFM3 ships
+    its own ``Lfm3ShortConv``, whose forward already accepts the new API and
+    has no ``slow_forward`` to adapt, so those modules are left untouched and
+    a checkpoint without short convolution is not an error.
     """
     shortconv_modules = [
         module for module in model.modules() if is_shortconv_class(type(module).__name__)
@@ -116,13 +122,29 @@ def _patch_shortconv_seq_idx(model: Any) -> bool:
         slow_forward = getattr(module, "slow_forward", None)
         if slow_forward is None:
             continue
-        if "seq_idx" in inspect.signature(slow_forward).parameters:
+        parameters = inspect.signature(slow_forward).parameters
+        if "seq_idx" in parameters and "cache" in parameters:
             continue
 
         def compatible_slow_forward(
-            self, *args, seq_idx=None, _slow_forward=slow_forward, **kwargs
+            self,
+            *args,
+            seq_idx=None,
+            cache=None,
+            _slow_forward=slow_forward,
+            _accepts_seq_idx="seq_idx" in parameters,
+            _accepts_cache="cache" in parameters,
+            _accepts_past_key_values="past_key_values" in parameters,
+            **kwargs,
         ):
-            del self, seq_idx
+            del self
+            if seq_idx is not None and _accepts_seq_idx:
+                kwargs["seq_idx"] = seq_idx
+            if cache is not None and "past_key_values" not in kwargs:
+                if _accepts_cache:
+                    kwargs["cache"] = cache
+                elif _accepts_past_key_values:
+                    kwargs["past_key_values"] = cache
             return _slow_forward(*args, **kwargs)
 
         module.slow_forward = MethodType(compatible_slow_forward, module)

@@ -5,6 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
+
 from lfm25_embedding_trainer.modeling import (
     _copy_compatible_remote_code,
     _patch_shortconv_seq_idx,
@@ -36,6 +38,10 @@ def test_indexed_nvidia_device_is_not_mislabeled_as_rocm() -> None:
 
 
 def test_shortconv_patch_ignores_transformers5_seq_idx() -> None:
+    pytest.importorskip(
+        "transformers.models.lfm2.modeling_lfm2",
+        exc_type=ImportError,
+    )
     from transformers.models.lfm2.modeling_lfm2 import Lfm2ShortConv
 
     class LegacyShortConv(Lfm2ShortConv):
@@ -92,3 +98,101 @@ def test_saved_remote_code_patch_tolerates_signature_formatting(tmp_path: Path) 
     forward = cast(Callable[..., Any], namespace["_noncausal_shortconv_forward"])
     signature = inspect.signature(forward)
     assert signature.parameters["seq_idx"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+class _PinnedRemoteShortConv:
+    """Stub of the LiquidAI remote code whose forward delegates to slow_forward."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        return self.slow_forward(*args, **kwargs)
+
+    def slow_forward(
+        self,
+        hidden_states: Any,
+        past_key_values: Any = None,
+        cache_position: Any = None,
+        attention_mask: Any = None,
+    ) -> Any:
+        self.calls.append({"past_key_values": past_key_values})
+        return hidden_states
+
+
+def test_patched_shortconv_accepts_transformers5_cache_keyword() -> None:
+    module = _PinnedRemoteShortConv()
+
+    class Model:
+        def modules(self) -> list[Any]:
+            return [module]
+
+    assert _patch_shortconv_seq_idx(Model()) is True
+    cache = object()
+    # transformers 5.26 dispatches with hidden_states=... and cache=... keywords.
+    assert module.forward(hidden_states=7, cache=cache, attention_mask=None) == 7
+    assert module.calls == [{"past_key_values": cache}]
+    # An explicit past_key_values wins over the renamed keyword.
+    module.forward(hidden_states=7, past_key_values="sentinel", cache=cache)
+    # A missing cache stays absent so non-cached forwards keep their old shape,
+    # and seq_idx is dropped because the pinned signature does not consume it.
+    module.forward(hidden_states=7, seq_idx="packed")
+    assert module.calls[-2:] == [{"past_key_values": "sentinel"}, {"past_key_values": None}]
+    assert _patch_shortconv_seq_idx(Model()) is False
+
+
+class _CacheAwareRemoteShortConv(_PinnedRemoteShortConv):
+    def slow_forward(  # noqa: F811 - deliberate variant of the pinned signature
+        self,
+        hidden_states: Any,
+        cache: Any = None,
+        attention_mask: Any = None,
+    ) -> Any:
+        self.calls.append({"cache": cache})
+        return hidden_states
+
+
+def test_patched_shortconv_forwards_cache_when_pinned_code_accepts_cache() -> None:
+    module = _CacheAwareRemoteShortConv()
+
+    class Model:
+        def modules(self) -> list[Any]:
+            return [module]
+
+    assert _patch_shortconv_seq_idx(Model()) is True
+    cache = object()
+    assert module.forward(hidden_states=7, cache=cache) == 7
+    assert module.calls == [{"cache": cache}]
+
+
+class _SavedSeqIdxShimShortConv(_PinnedRemoteShortConv):
+    """Stub of a saved checkpoint's shimmed _noncausal_shortconv_forward."""
+
+    def slow_forward(  # noqa: F811 - deliberate variant of the pinned signature
+        self,
+        hidden_states: Any,
+        past_key_values: Any = None,
+        *,
+        seq_idx: Any = None,
+    ) -> Any:
+        self.calls.append({"past_key_values": past_key_values, "seq_idx": seq_idx})
+        return hidden_states
+
+
+def test_patched_shortconv_covers_saved_checkpoints_seq_idx_shim() -> None:
+    module = _SavedSeqIdxShimShortConv()
+
+    class Model:
+        def modules(self) -> list[Any]:
+            return [module]
+
+    # Saved checkpoints reload with the shipped seq_idx shim but no cache
+    # parameter, so the wrapper must still apply for the cache rename.
+    assert _patch_shortconv_seq_idx(Model()) is True
+    cache = object()
+    assert module.forward(hidden_states=7, cache=cache) == 7
+    assert module.calls == [{"past_key_values": cache, "seq_idx": None}]
+    # seq_idx keeps flowing when the saved signature consumes it.
+    module.forward(hidden_states=7, seq_idx="packed")
+    assert module.calls[-1] == {"past_key_values": None, "seq_idx": "packed"}
+    assert _patch_shortconv_seq_idx(Model()) is False
