@@ -141,7 +141,7 @@ def _download_dataset(dataset_repo: str) -> dict[str, Path]:
 def _count_rows(path: Path) -> int:
     """Count the non-empty lines of a JSONL file without parsing them."""
     total = 0
-    with path.open(encoding="utf-8") as handle:
+    with Path(path).open(encoding="utf-8") as handle:
         for line in handle:
             if line.strip():
                 total += 1
@@ -154,7 +154,7 @@ def _negatives_stats(path: Path) -> dict[str, Any]:
     total = 0
     minimum = 0
     maximum = 0
-    with path.open(encoding="utf-8") as handle:
+    with Path(path).open(encoding="utf-8") as handle:
         for line in handle:
             if not line.strip():
                 continue
