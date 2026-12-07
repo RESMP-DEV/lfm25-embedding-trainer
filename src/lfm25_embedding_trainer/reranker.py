@@ -235,11 +235,15 @@ class Qwen3RerankerScorer:
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_id, revision=revision, trust_remote_code=True
         )
+        # transformers 5.26 defaults use_kernels=True, which tries to download
+        # kernels-community/mamba-ssm and fails offline for LFM3 (the embed path
+        # already disables it), so keep the eager path here too.
         self.model = AutoModelForCausalLM.from_pretrained(
             model_id,
             revision=revision,
             trust_remote_code=True,
             dtype=getattr(torch, dtype),
+            use_kernels=False,
         )
         self.model.to(self.device)
         self.model.eval()
@@ -406,6 +410,7 @@ def train_reranker(
         revision=config.model_revision,
         trust_remote_code=True,
         dtype=load_dtype,
+        use_kernels=False,
     )
     model.to(resolved_device)
     if device_type == "cuda":
