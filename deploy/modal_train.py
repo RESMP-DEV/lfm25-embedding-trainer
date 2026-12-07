@@ -24,7 +24,7 @@ from pathlib import Path
 import modal
 
 REPO_URL = "https://github.com/RESMP-DEV/lfm25-embedding-trainer"
-REPO_COMMIT = "3fc02bb"
+REPO_COMMIT = "0ae9503"
 REPO_DIR = Path("/root/repo")
 BASE_MODEL = "LiquidAI/LFM3-1.7B-Base"
 BASE_SNAPSHOT = Path("/root/hf/base/LFM3-1.7B-Base")
