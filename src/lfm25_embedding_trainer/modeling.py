@@ -318,6 +318,11 @@ class EmbeddingEncoder:
             revision=revision,
             trust_remote_code=True,
             device=self.device,
+            # transformers 5.x asks the kernels package to swap LFM3's conv
+            # layers for a fused kernel whose forward signature does not match,
+            # and raises when the package is absent. Stay on the eager path.
+            model_kwargs={"use_kernels": False},
+            config_kwargs={"use_kernels": False},
         )
         _patch_shortconv_seq_idx(self.model)
         maximum_length = self.model.max_seq_length
