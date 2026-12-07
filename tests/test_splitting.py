@@ -255,14 +255,19 @@ def test_split_caches_one_split_key_per_component(
     source.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
     real_sha256 = splitting.hashlib.sha256
+    real_blake2b = splitting.hashlib.blake2b
     calls = 0
 
-    def counting_sha256(data: bytes):
+    def counting_blake2b(data: bytes):
         nonlocal calls
         calls += 1
-        return real_sha256(data)
+        return real_blake2b(data)
 
-    monkeypatch.setattr(splitting, "hashlib", SimpleNamespace(sha256=counting_sha256))
+    monkeypatch.setattr(
+        splitting,
+        "hashlib",
+        SimpleNamespace(sha256=real_sha256, blake2b=counting_blake2b),
+    )
     output = tmp_path / "splits"
 
     counts = split_pairs(source, output, dev_ratio=0.3, test_ratio=0.3)
@@ -276,7 +281,7 @@ def test_split_caches_one_split_key_per_component(
         ]
         nodes.append(("document-group", "catalog", f"group-{component}"))
         key = json.dumps(sorted(nodes), ensure_ascii=False, separators=(",", ":")).encode()
-        bucket = int.from_bytes(hashlib.sha256(key).digest()[:8], "big") / 2**64
+        bucket = int.from_bytes(hashlib.blake2b(key).digest()[:8], "big") / 2**64
         if bucket < 0.3:
             return "test"
         if bucket < 0.6:

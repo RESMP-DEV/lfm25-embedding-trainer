@@ -24,7 +24,7 @@ from pathlib import Path
 import modal
 
 REPO_URL = "https://github.com/RESMP-DEV/lfm25-embedding-trainer"
-REPO_COMMIT = "d56690a"
+REPO_COMMIT = "3fc02bb"
 REPO_DIR = Path("/root/repo")
 BASE_MODEL = "LiquidAI/LFM3-1.7B-Base"
 BASE_SNAPSHOT = Path("/root/hf/base/LFM3-1.7B-Base")
@@ -150,22 +150,23 @@ def _train(max_steps: int, batch_size: int | None, push_repo: str | None) -> dic
         )
 
     SPLIT_DIR.mkdir(parents=True, exist_ok=True)
-    if not (SPLIT_DIR / "test.jsonl").exists():
-        print(f"[split] {pairs} -> {SPLIT_DIR}")
-        _run(
-            [
-                "python",
-                "scripts/make_split.py",
-                "--input",
-                str(pairs),
-                "--output-dir",
-                str(SPLIT_DIR),
-                "--fractions",
-                "0.8",
-                "0.1",
-                "0.1",
-            ]
-        )
+    # Always recompute: the split is deterministic, and a stale partition left on
+    # the volume by an earlier partial run would silently shrink the eval.
+    print(f"[split] {pairs} -> {SPLIT_DIR}")
+    _run(
+        [
+            "python",
+            "scripts/make_split.py",
+            "--input",
+            str(pairs),
+            "--output-dir",
+            str(SPLIT_DIR),
+            "--fractions",
+            "0.8",
+            "0.1",
+            "0.1",
+        ]
+    )
 
     _write_runtime_config(max_steps)
     if batch_size is not None:
@@ -198,7 +199,9 @@ def _train(max_steps: int, batch_size: int | None, push_repo: str | None) -> dic
             "python",
             "-m",
             "lfm25_embedding_trainer.evaluation",
+            "--model",
             str(model_dir),
+            "--pairs",
             str(SPLIT_DIR / "test.jsonl"),
             "--output",
             str(artifact),
