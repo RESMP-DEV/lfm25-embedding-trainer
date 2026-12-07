@@ -31,10 +31,93 @@ TRUE_TOKEN_ID = 9693
 FALSE_TOKEN_ID = 2152
 DEFAULT_INSTRUCTION = "Given a web search query, retrieve relevant passages that answer the query."
 
+RERANK_TEMPLATES = ("simple", "qwen3-official")
+QWEN3_OFFICIAL_SYSTEM_PROMPT = (
+    "Judge whether the Document meets the requirements based on the Query and the "
+    'Instruct provided. Note that the answer can only be "yes" or "no".'
+)
 
-def format_rerank_input(instruction: str, query: str, document: str) -> str:
-    """Format one rerank pair as instruction, query, and document."""
-    return f"<Instruction>: {instruction}\n<Query>: {query}\n<Document>: {document}"
+
+def _qwen3_official_user_turn(instruction: str, query: str, document: str) -> str:
+    """Build the user turn of the official Qwen3-Reranker prompt."""
+    return f"<Instruct>: {instruction}\n<Query>: {query}\n<Document>: {document}"
+
+
+def _qwen3_official_fallback(instruction: str, query: str, document: str) -> str:
+    """Render the official chat template without a tokenizer.
+
+    This is the string the Qwen chat template produces for the official system
+    prompt and user turn, so a checkpoint that ships no chat template still
+    gets the same prompt shape and the same yes/no token ids.
+    """
+    return (
+        f"<|im_start|>system\n{QWEN3_OFFICIAL_SYSTEM_PROMPT}<|im_end|>\n"
+        "<|im_start|>user\n"
+        f"{_qwen3_official_user_turn(instruction, query, document)}<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+
+def _qwen3_official_chat(tokenizer: Any, instruction: str, query: str, document: str) -> str | None:
+    """Apply the tokenizer's chat template, or return None when it cannot.
+
+    The official Qwen3-Reranker prompt is a chat prompt, so the tokenizer's own
+    chat template is the faithful renderer.  A tokenizer without a chat
+    template, or one whose template rejects the official roles, falls back to
+    the plain string.
+    """
+    apply_chat_template = getattr(tokenizer, "apply_chat_template", None)
+    if not callable(apply_chat_template):
+        return None
+    messages = [
+        {"role": "system", "content": QWEN3_OFFICIAL_SYSTEM_PROMPT},
+        {"role": "user", "content": _qwen3_official_user_turn(instruction, query, document)},
+    ]
+    try:
+        return str(
+            apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        )
+    except (TypeError, ValueError, KeyError, AttributeError):
+        try:
+            return str(apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
+        except (TypeError, ValueError, KeyError, AttributeError):
+            return None
+
+
+def format_rerank_input(
+    instruction: str,
+    query: str,
+    document: str,
+    *,
+    template: str = "simple",
+    tokenizer: Any | None = None,
+) -> str:
+    """Format one rerank pair as instruction, query, and document.
+
+    The ``simple`` template is the plain marker string the trainer has always
+    used and stays the default.  The ``qwen3-official`` template is the
+    official Qwen3-Reranker prompt: the official system instruction plus an
+    ``<Instruct>``/``<Query>``/``<Document>`` user turn, rendered through the
+    tokenizer's chat template when one is available and otherwise as the
+    equivalent plain chat string.  Both templates are scored with the same
+    yes/no token ids.
+    """
+    if template == "simple":
+        return f"<Instruction>: {instruction}\n<Query>: {query}\n<Document>: {document}"
+    if template == "qwen3-official":
+        if tokenizer is not None:
+            rendered = _qwen3_official_chat(tokenizer, instruction, query, document)
+            if rendered is not None:
+                return rendered
+        return _qwen3_official_fallback(instruction, query, document)
+    raise ValueError(
+        f"unknown rerank template {template!r}; supported templates: {', '.join(RERANK_TEMPLATES)}"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +214,7 @@ class Qwen3RerankerScorer:
         true_token_id: int = TRUE_TOKEN_ID,
         false_token_id: int = FALSE_TOKEN_ID,
         dtype: str = "bfloat16",
+        template: str = "simple",
     ) -> None:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -143,6 +227,9 @@ class Qwen3RerankerScorer:
         self.instruction = instruction
         self.max_length = max_length
         self.batch_size = batch_size
+        # Fail fast on an unknown template before the model is loaded.
+        format_rerank_input(instruction, "", "", template=template)
+        self.template = template
         self.device = resolve_device(device)
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_id, revision=revision, trust_remote_code=True
@@ -157,15 +244,20 @@ class Qwen3RerankerScorer:
         self.model.eval()
 
     def format(self, query: str, document: str) -> str:
-        """Format one pair with the configured instruction."""
-        return format_rerank_input(self.instruction, query, document)
+        """Format one pair with the configured instruction and template."""
+        return format_rerank_input(
+            self.instruction,
+            query,
+            document,
+            template=self.template,
+            tokenizer=self.tokenizer,
+        )
 
     def score_pairs(self, pairs: Sequence[tuple[str, str]]) -> list[float]:
         """Return one relevance score per (query, document) pair."""
         torch = self.torch
         scores: list[float] = []
-        for start in range(0, len(pairs), self.batch_size):
-            chunk = list(pairs[start : start + self.batch_size])
+        for chunk in _chunks(pairs, self.batch_size):
             texts = [self.format(query, document) for query, document in chunk]
             encoded = self.tokenizer(
                 texts,
@@ -224,6 +316,19 @@ def _candidate_texts(
     return texts, counts
 
 
+def _chunks(values: Sequence[Any], chunk_size: int) -> list[list[Any]]:
+    """Split a sequence into forward chunks of at most ``chunk_size`` items.
+
+    The chunk size is the number of items that go through one forward pass.  It
+    is not the batch size: the batch size counts the training triples of one
+    outer batch, while a chunk carries the formatted candidates of those
+    triples.
+    """
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    return [list(values[start : start + chunk_size]) for start in range(0, len(values), chunk_size)]
+
+
 def _candidate_logits(
     model: Any,
     tokenizer: Any,
@@ -236,8 +341,9 @@ def _candidate_logits(
 
     true_chunks: list[Any] = []
     false_chunks: list[Any] = []
-    for start in range(0, len(texts), config.batch_size):
-        chunk = list(texts[start : start + config.batch_size])
+    # One forward pass carries at most ``chunk_size`` formatted candidates.
+    chunk_size = config.batch_size
+    for chunk in _chunks(texts, chunk_size):
         encoded = tokenizer(
             chunk,
             return_tensors="pt",
@@ -274,7 +380,7 @@ def train_reranker(
     )
 
     from .data import read_jsonl
-    from .modeling import resolve_device
+    from .modeling import accelerator_backend, resolve_device
 
     if config.model_type != "rerank":
         raise ValueError(f"model_type must be rerank, not {config.model_type!r}")
@@ -288,15 +394,40 @@ def train_reranker(
     tokenizer = AutoTokenizer.from_pretrained(
         config.model_id, revision=config.model_revision, trust_remote_code=True
     )
+    # A 1.7B model in fp32 needs about 27 GB for weights, gradients, and AdamW
+    # state before a single activation is stored, so it cannot fit a 24 GB card.
+    # Loading the checkpoint in the training dtype halves the weights and the
+    # gradients, and autocast keeps the forward pass in the same dtype.
+    load_dtype = torch.float32
+    if device_type == "cuda" and config.precision in {"fp16", "bf16"}:
+        load_dtype = torch.float16 if config.precision == "fp16" else torch.bfloat16
     model = AutoModelForCausalLM.from_pretrained(
-        config.model_id, revision=config.model_revision, trust_remote_code=True
+        config.model_id,
+        revision=config.model_revision,
+        trust_remote_code=True,
+        dtype=load_dtype,
     )
     model.to(resolved_device)
+    if device_type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.cuda.reset_peak_memory_stats(resolved_device)
     model.train()
+    if getattr(config, "gradient_checkpointing", False):
+        # Trading compute for memory: the reranker scores every candidate of a
+        # triple, so the stored activations decide whether the run fits.
+        for module in model.modules():
+            enable = getattr(module, "gradient_checkpointing_enable", None)
+            if enable is not None:
+                enable()
+                break
+    # Fused AdamW is a useful NVIDIA default, but its support varies across
+    # ROCm device families and PyTorch builds, so it stays CUDA-only.
+    fused_optimizer = accelerator_backend(torch, resolved_device) == "cuda"
     optimizer = AdamW(
         model.parameters(),
         lr=config.learning_rate,
         weight_decay=config.weight_decay,
+        fused=fused_optimizer,
     )
     batches = _batches(triples, config.batch_size)
     available_steps = len(batches) * config.epochs
@@ -379,6 +510,15 @@ def train_reranker(
         "duration_seconds": time.monotonic() - started_clock,
         "device": resolved_device,
         "torch_version": torch.__version__,
+        "model_dtype": str(load_dtype),
+        "fused_optimizer": fused_optimizer,
+        "gradient_checkpointing": bool(getattr(config, "gradient_checkpointing", False)),
+        "peak_memory_allocated_bytes": (
+            torch.cuda.max_memory_allocated(resolved_device) if device_type == "cuda" else None
+        ),
+        "peak_memory_reserved_bytes": (
+            torch.cuda.max_memory_reserved(resolved_device) if device_type == "cuda" else None
+        ),
     }
     (output_dir / "training_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return receipt

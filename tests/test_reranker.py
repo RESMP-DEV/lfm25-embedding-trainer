@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import numpy as np
 import pytest
 
 from lfm25_embedding_trainer.reranker import (
     DEFAULT_INSTRUCTION,
     FALSE_TOKEN_ID,
+    QWEN3_OFFICIAL_SYSTEM_PROMPT,
     TRUE_TOKEN_ID,
+    _candidate_texts,
+    _chunks,
     build_rerank_triples,
     format_rerank_input,
     pointwise_pair_loss,
     pointwise_triple_loss,
     yes_no_probability,
 )
-from lfm25_embedding_trainer.training import _distillation_loss, _teacher_kl_divergence
+from lfm25_embedding_trainer.training import (
+    TrainConfig,
+    _distillation_loss,
+    _teacher_kl_divergence,
+)
 
 
 def test_yes_no_probability_matches_the_two_way_softmax() -> None:
@@ -170,3 +180,132 @@ def test_negatives_join_the_embed_denominator() -> None:
     )
 
     assert with_negative > without_negative
+
+
+class _StubChatTokenizer:
+    """Stub tokenizer that records the chat template call."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def apply_chat_template(self, messages: Any, **kwargs: Any) -> str:
+        self.calls.append({"messages": messages, **kwargs})
+        return "chat-template-rendered"
+
+
+def test_qwen3_official_template_carries_instruct_query_and_document_in_order() -> None:
+    formatted = format_rerank_input(
+        DEFAULT_INSTRUCTION, "reset router", "hold the button", template="qwen3-official"
+    )
+
+    assert "<Instruct>: " in formatted
+    assert "<Query>: " in formatted
+    assert "<Document>: " in formatted
+    assert formatted.index("<Instruct>: ") < formatted.index("<Query>: ")
+    assert formatted.index("<Query>: ") < formatted.index("<Document>: ")
+    assert QWEN3_OFFICIAL_SYSTEM_PROMPT in formatted
+    assert DEFAULT_INSTRUCTION in formatted
+    assert "reset router" in formatted
+    assert "hold the button" in formatted
+    assert formatted.endswith("<|im_start|>assistant\n")
+
+
+def test_qwen3_official_template_keeps_the_same_yes_no_token_ids() -> None:
+    simple = format_rerank_input(DEFAULT_INSTRUCTION, "query", "document")
+    official = format_rerank_input(
+        DEFAULT_INSTRUCTION, "query", "document", template="qwen3-official"
+    )
+
+    assert (TRUE_TOKEN_ID, FALSE_TOKEN_ID) == (9693, 2152)
+    assert simple != official
+
+
+def test_qwen3_official_template_prefers_the_tokenizer_chat_template() -> None:
+    tokenizer = _StubChatTokenizer()
+
+    formatted = format_rerank_input(
+        DEFAULT_INSTRUCTION,
+        "query",
+        "document",
+        template="qwen3-official",
+        tokenizer=tokenizer,
+    )
+
+    assert formatted == "chat-template-rendered"
+    call = tokenizer.calls[0]
+    assert call["add_generation_prompt"] is True
+    messages = call["messages"]
+    assert messages[0]["role"] == "system"
+    assert messages[0]["content"] == QWEN3_OFFICIAL_SYSTEM_PROMPT
+    assert messages[1]["role"] == "user"
+    assert "<Instruct>: " in messages[1]["content"]
+    assert "<Query>: " in messages[1]["content"]
+    assert "<Document>: " in messages[1]["content"]
+
+
+def test_simple_template_stays_the_default_and_ignores_the_tokenizer() -> None:
+    tokenizer = _StubChatTokenizer()
+    expected = f"<Instruction>: {DEFAULT_INSTRUCTION}\n<Query>: query\n<Document>: document"
+
+    assert format_rerank_input(DEFAULT_INSTRUCTION, "query", "document") == expected
+    assert (
+        format_rerank_input(DEFAULT_INSTRUCTION, "query", "document", tokenizer=tokenizer)
+        == expected
+    )
+    assert tokenizer.calls == []
+
+
+def test_unknown_rerank_template_is_rejected() -> None:
+    with pytest.raises(ValueError, match="template"):
+        format_rerank_input(DEFAULT_INSTRUCTION, "query", "document", template="qwen4-official")
+
+
+def test_chunking_keeps_every_formatted_candidate() -> None:
+    triples = build_rerank_triples(
+        [
+            {"query": "q1", "positive": "p1", "negatives": ["n1", "n2"]},
+            {"query": "q2", "positive": "p2", "negatives": ["n3"]},
+        ]
+    )
+
+    texts, counts = _candidate_texts(triples, DEFAULT_INSTRUCTION)
+
+    assert counts == [3, 2]
+    assert len(texts) == sum(counts)
+    for chunk_size in (1, 2, 3, 5, 8):
+        chunks = _chunks(texts, chunk_size)
+        assert [text for chunk in chunks for text in chunk] == texts
+        assert all(len(chunk) <= chunk_size for chunk in chunks)
+        assert sum(len(chunk) for chunk in chunks) == len(texts)
+
+
+def test_chunk_size_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="chunk_size"):
+        _chunks(["a"], 0)
+
+
+def test_lfm3_rerank_config_loads_with_the_project_loader() -> None:
+    config_path = Path(__file__).resolve().parents[1] / "configs" / "lfm3-rerank.toml"
+
+    config = TrainConfig.load(config_path)
+
+    assert config.model_id == "/home/kearm/models/LFM3-1.7B-Base-st"
+    assert config.model_revision == "main"
+    assert config.model_type == "rerank"
+    assert config.precision == "bf16"
+    assert config.gradient_checkpointing is True
+    assert config.max_length == 1024
+    assert config.batch_size == 2
+    assert config.learning_rate == pytest.approx(1e-5)
+    assert config.weight_decay == pytest.approx(0.01)
+    assert config.warmup_ratio == pytest.approx(0.03)
+    assert config.epochs == 1
+    assert config.temperature == pytest.approx(0.05)
+    assert config.gradient_accumulation_steps == 4
+    assert config.seed == 42
+    assert config.max_steps == 2000
+    assert config.log_every_steps == 10
+    assert config.rerank_max_negatives == 4
+    assert config.rerank_instruction == (
+        "Given a query, retrieve relevant code or passages that answer the query."
+    )

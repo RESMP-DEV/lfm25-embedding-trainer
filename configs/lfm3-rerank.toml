@@ -1,0 +1,36 @@
+# Pointwise reranker training for LFM3-1.7B-Base on a 24 GiB CUDA card.
+#
+# The reranker scores every candidate of a triple with the yes/no logits, so a
+# batch of two triples with four negatives each is 18 formatted candidates per
+# step. A 1.7B model in fp32 needs about 27 GB for weights, gradients, and
+# AdamW state alone, so the checkpoint is loaded in bf16 and the forward pass
+# recomputes its activations with gradient checkpointing.
+#
+# Build the packaged directory on the compute host first:
+#   python scripts/package_lfm3_st.py \
+#     /home/kearm/models/LFM3-1.7B-Base \
+#     /home/kearm/models/LFM3-1.7B-Base-st \
+#     2048
+#
+# Train with the same pair file the embed path uses:
+#   lfm25-embed train data/splits/train.jsonl \
+#     --config configs/lfm3-rerank.toml \
+#     --output models/lfm3-reranker
+model_id = "/home/kearm/models/LFM3-1.7B-Base-st"
+model_revision = "main"
+max_length = 1024
+batch_size = 2
+learning_rate = 1e-05
+weight_decay = 0.01
+warmup_ratio = 0.03
+epochs = 1
+temperature = 0.05
+gradient_accumulation_steps = 4
+seed = 42
+max_steps = 2000
+log_every_steps = 10
+precision = "bf16"
+gradient_checkpointing = true
+model_type = "rerank"
+rerank_instruction = "Given a query, retrieve relevant code or passages that answer the query."
+rerank_max_negatives = 4
