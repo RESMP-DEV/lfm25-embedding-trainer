@@ -6,6 +6,7 @@ import inspect
 import io
 import shutil
 import tokenize
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MethodType
 from typing import Any, Literal, cast
@@ -13,18 +14,108 @@ from typing import Any, Literal, cast
 import numpy as np
 
 PromptName = Literal["query", "document"]
+PoolingMode = Literal["cls", "mean", "max", "lasttoken"]
+
+DEFAULT_POOLING_MODE: PoolingMode = "cls"
+REQUIRED_PROMPTS: tuple[str, ...] = ("query", "document")
+
+POOLING_CONFIG_KEYS: dict[PoolingMode, str] = {
+    "cls": "pooling_mode_cls_token",
+    "mean": "pooling_mode_mean_tokens",
+    "max": "pooling_mode_max_tokens",
+    "lasttoken": "pooling_mode_lasttoken",
+}
+UNSUPPORTED_POOLING_CONFIG_KEYS = (
+    "pooling_mode_mean_sqrt_len_tokens",
+    "pooling_mode_weightedmean_tokens",
+)
+SHORTCONV_CLASS_NAMES = ("Lfm2ShortConv", "Lfm3ShortConv")
+
+
+def is_shortconv_class(class_name: str) -> bool:
+    """Return True for the LFM short-convolution module classes.
+
+    LFM2.5 checkpoints ship ``Lfm2ShortConv`` and LFM3 ships
+    ``Lfm3ShortConv``. Matching on the class name keeps the patch working
+    across Transformers releases that expose only one of them.
+    """
+    return class_name in SHORTCONV_CLASS_NAMES or class_name.endswith("ShortConv")
+
+
+def resolve_pooling_mode(
+    config: Mapping[str, Any] | None,
+    default: PoolingMode = DEFAULT_POOLING_MODE,
+) -> PoolingMode:
+    """Select the pooling mode declared by a Sentence Transformers pooling config.
+
+    Both the legacy boolean keys and the modern ``pooling_mode`` key are
+    understood, so a checkpoint packaged for last-token pooling and the
+    LFM2.5 checkpoint's CLS pooling resolve the same way.
+    """
+    if not config:
+        return default
+    declared = config.get("pooling_mode")
+    if isinstance(declared, (list, tuple)):
+        raise ValueError("multi-mode pooling is not supported by this trainer")
+    if isinstance(declared, str):
+        if declared not in POOLING_CONFIG_KEYS:
+            raise ValueError(
+                f"unsupported pooling mode {declared!r}; "
+                f"supported modes: {', '.join(sorted(POOLING_CONFIG_KEYS))}"
+            )
+        return cast(PoolingMode, declared)
+    enabled = [mode for mode, key in POOLING_CONFIG_KEYS.items() if config.get(key)]
+    if len(enabled) > 1:
+        raise ValueError(f"pooling config enables several modes: {', '.join(sorted(enabled))}")
+    if enabled:
+        return enabled[0]
+    unsupported = [key for key in UNSUPPORTED_POOLING_CONFIG_KEYS if config.get(key)]
+    if unsupported:
+        raise ValueError(f"unsupported pooling mode enabled: {', '.join(sorted(unsupported))}")
+    return default
+
+
+def _module_config(module: Any) -> dict[str, Any] | None:
+    getter = getattr(module, "get_config_dict", None)
+    if not callable(getter):
+        return None
+    config = getter()
+    if not isinstance(config, dict):
+        return None
+    return config
+
+
+def pooling_mode_from_model(model: Any) -> PoolingMode | None:
+    """Return the pooling mode declared by a loaded Sentence Transformers model."""
+    modules = getattr(model, "modules", None)
+    if not callable(modules):
+        return None
+    for module in modules():
+        config = _module_config(module)
+        if config is None:
+            continue
+        if "pooling_mode" in config or any(key in config for key in POOLING_CONFIG_KEYS.values()):
+            return resolve_pooling_mode(config)
+    return None
 
 
 def _patch_shortconv_seq_idx(model: Any) -> bool:
-    """Adapt Liquid's pinned non-causal short-conv patch to Transformers 5.x."""
-    from transformers.models.lfm2.modeling_lfm2 import Lfm2ShortConv
+    """Adapt Liquid's pinned non-causal short-conv patch to Transformers 5.x.
 
-    shortconv_modules = [module for module in model.modules() if isinstance(module, Lfm2ShortConv)]
-    if not shortconv_modules:
-        raise ValueError("embedding checkpoint does not contain an Lfm2ShortConv module")
+    LFM2.5 checkpoints replace ``Lfm2ShortConv.slow_forward`` with a pinned
+    implementation that predates the Transformers 5.x ``seq_idx`` argument.
+    LFM3 ships its own ``Lfm3ShortConv``, whose forward already accepts
+    ``seq_idx`` and has no ``slow_forward`` to adapt, so those modules are
+    left untouched and a checkpoint without short convolution is not an error.
+    """
+    shortconv_modules = [
+        module for module in model.modules() if is_shortconv_class(type(module).__name__)
+    ]
     patched = False
     for module in shortconv_modules:
-        slow_forward = module.slow_forward
+        slow_forward = getattr(module, "slow_forward", None)
+        if slow_forward is None:
+            continue
         if "seq_idx" in inspect.signature(slow_forward).parameters:
             continue
 
@@ -76,21 +167,32 @@ def _signature_span(code: str, function: ast.FunctionDef) -> tuple[int, int]:
     raise ValueError("cannot locate the end of the remote-code function signature")
 
 
-def _copy_compatible_remote_code(source: Path, destination: Path) -> None:
+def _copy_compatible_remote_code(source: Path | None, destination: Path) -> bool:
+    """Copy a checkpoint's remote code, adding the Transformers 5.x ``seq_idx`` shim.
+
+    Returns ``False`` when there is no remote code to ship, which is the case
+    for a native Transformers checkpoint. Remote code that does not define the
+    LFM2 bidirectional helper is copied unchanged.
+    """
+    if source is None or not source.exists():
+        return False
     code = source.read_text(encoding="utf-8")
     try:
         tree = ast.parse(code, filename=str(source))
     except SyntaxError as exc:
-        raise ValueError(f"cannot parse pinned LFM2 remote code at {source}") from exc
+        raise ValueError(f"cannot parse remote code at {source}") from exc
     functions = [
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name == "_noncausal_shortconv_forward"
     ]
-    if len(functions) != 1:
+    if len(functions) > 1:
         raise ValueError(
-            "pinned LFM2 remote code must define exactly one _noncausal_shortconv_forward function"
+            "remote code must define at most one _noncausal_shortconv_forward function"
         )
+    if not functions:
+        shutil.copyfile(source, destination)
+        return True
     function = functions[0]
     parameters = {
         argument.arg
@@ -119,6 +221,50 @@ def _copy_compatible_remote_code(source: Path, destination: Path) -> None:
                 "review and pin the LFM2 remote-code revision"
             ) from exc
     destination.write_text(code, encoding="utf-8")
+    return True
+
+
+def remote_code_source(model_class: type) -> Path | None:
+    """Return the remote-code file backing a model class.
+
+    Native Transformers classes live inside the ``transformers`` package and
+    carry no remote code, so ``None`` is returned for them.
+    """
+    module_name = getattr(model_class, "__module__", "")
+    if module_name == "transformers" or module_name.startswith("transformers."):
+        return None
+    try:
+        file = inspect.getfile(model_class)
+    except (OSError, TypeError):
+        return None
+    return Path(file)
+
+
+def _ship_remote_code(model_class: type, directory: Path) -> list[Path]:
+    """Copy the checkpoint's remote code into the saved directory.
+
+    Native Transformers checkpoints carry no remote code, so nothing is
+    copied. A remote module can import sibling modules (LFM3 imports
+    ``lfm3_conv``), so every Python file beside the loaded module ships with
+    the saved checkpoint.
+    """
+    source = remote_code_source(model_class)
+    if source is None:
+        return []
+    directory.mkdir(parents=True, exist_ok=True)
+    shipped: list[Path] = []
+    for remote_file in sorted(source.parent.glob("*.py")):
+        if remote_file.name.startswith("_"):
+            continue
+        destination = directory / remote_file.name
+        if remote_file.name == source.name:
+            if not _copy_compatible_remote_code(remote_file, destination):
+                continue
+        else:
+            shutil.copyfile(remote_file, destination)
+        shutil.copystat(remote_file, destination)
+        shipped.append(destination)
+    return shipped
 
 
 def resolve_device(requested: str) -> str:
@@ -150,9 +296,16 @@ def accelerator_backend(torch_module: Any, device: str) -> str:
 
 
 class EmbeddingEncoder:
-    """Prompt-aware LFM2.5 embedding checkpoint with its native CLS pooling."""
+    """Prompt-aware embedding checkpoint with a configurable pooling mode."""
 
-    def __init__(self, model_id: str, revision: str = "main", device: str = "auto") -> None:
+    def __init__(
+        self,
+        model_id: str,
+        revision: str = "main",
+        device: str = "auto",
+        pooling_mode: PoolingMode | None = None,
+        required_prompts: Sequence[str] = REQUIRED_PROMPTS,
+    ) -> None:
         import torch
         from sentence_transformers import SentenceTransformer
 
@@ -171,8 +324,18 @@ class EmbeddingEncoder:
         if maximum_length is None:
             raise ValueError("embedding checkpoint does not declare a maximum sequence length")
         self.maximum_length = maximum_length
-        required_prompts = {"query", "document"}
-        missing_prompts = required_prompts.difference(self.model.prompts)
+        detected_pooling = pooling_mode_from_model(self.model)
+        if (
+            pooling_mode is not None
+            and detected_pooling is not None
+            and pooling_mode != detected_pooling
+        ):
+            raise ValueError(
+                f"requested pooling mode {pooling_mode!r} does not match "
+                f"the checkpoint's {detected_pooling!r}"
+            )
+        self.pooling_mode: PoolingMode = pooling_mode or detected_pooling or DEFAULT_POOLING_MODE
+        missing_prompts = set(required_prompts).difference(self.model.prompts)
         if missing_prompts:
             missing = ", ".join(sorted(missing_prompts))
             raise ValueError(
@@ -221,7 +384,4 @@ class EmbeddingEncoder:
         # Do not persist that transient value as the checkpoint's maximum length.
         self.model.max_seq_length = self.maximum_length
         self.model.save_pretrained(str(directory), safe_serialization=True)
-        remote_code = Path(inspect.getfile(self.model[0].auto_model.__class__))
-        destination = directory / "modeling_lfm2_bidirectional.py"
-        _copy_compatible_remote_code(remote_code, destination)
-        shutil.copystat(remote_code, destination)
+        _ship_remote_code(self.model[0].auto_model.__class__, directory)

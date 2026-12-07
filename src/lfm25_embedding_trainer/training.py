@@ -6,6 +6,7 @@ import math
 import random
 import time
 import tomllib
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +35,13 @@ class TrainConfig:
     log_every_steps: int = 10
     precision: Literal["fp32", "fp16", "bf16"] = "fp32"
     fp16_initial_scale: float = 128.0
+    model_type: Literal["embed", "rerank"] = "embed"
+    teacher_kl_weight: float = 0.0
+    teacher_model_id: str | None = None
+    teacher_model_revision: str | None = None
+    teacher_temperature: float = 1.0
+    rerank_instruction: str | None = None
+    rerank_max_negatives: int = 8
 
     @classmethod
     def load(cls, path: Path) -> TrainConfig:
@@ -48,6 +56,59 @@ class TrackingConfig:
     entity: str | None = None
     run_name: str | None = None
     group: str | None = None
+
+
+PairRecord = tuple[str, str, str, str, tuple[tuple[str, str], ...]]
+
+
+# Numeric helpers that work on numpy arrays and torch tensors alike. Training
+# runs on a CUDA host where torch is available, while the unit tests run on a
+# host where torch is blocked, so the score and loss math is written once
+# against this shim instead of being duplicated per backend.
+
+
+def backend_exp(value: Any) -> Any:
+    """Exponential that keeps torch tensors differentiable."""
+    method = getattr(value, "exp", None)
+    return method() if callable(method) else np.exp(value)
+
+
+def backend_log(value: Any) -> Any:
+    """Natural logarithm that keeps torch tensors differentiable."""
+    method = getattr(value, "log", None)
+    return method() if callable(method) else np.log(value)
+
+
+def backend_log1p(value: Any) -> Any:
+    """``log(1 + value)`` that keeps torch tensors differentiable."""
+    method = getattr(value, "log1p", None)
+    return method() if callable(method) else np.log1p(value)
+
+
+def backend_maximum(left: Any, right: Any) -> Any:
+    """Elementwise maximum across numpy arrays and torch tensors."""
+    method = getattr(left, "maximum", None)
+    return method(right) if callable(method) else np.maximum(left, right)
+
+
+def backend_sum(value: Any) -> Any:
+    """Total sum across numpy arrays and torch tensors."""
+    return value.sum()
+
+
+def backend_mean(value: Any) -> Any:
+    """Mean across numpy arrays and torch tensors."""
+    return value.mean()
+
+
+def backend_max(value: Any) -> Any:
+    """Largest element across numpy arrays and torch tensors."""
+    return value.max()
+
+
+def backend_softplus(value: Any) -> Any:
+    """``log(1 + exp(value))`` that stays finite for large magnitudes."""
+    return backend_maximum(value, 0) + backend_log1p(backend_exp(-abs(value)))
 
 
 def _sha256(path: Path) -> str:
@@ -70,24 +131,86 @@ def _identity_key(source: object, identifier: object) -> str:
     return json.dumps([str(source), str(identifier)], ensure_ascii=False, separators=(",", ":"))
 
 
-def _load_pairs(path: Path) -> list[tuple[str, str, str, str]]:
+def read_negative_references(row: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    """Read the optional per-record negatives as (text, document key) pairs.
+
+    A mined negative is a document reference with the same shape as the
+    positive document: ``source`` names the corpus namespace, ``source_id``
+    identifies the document inside it, and ``text`` holds the body.  Such a
+    negative keeps the document identity of the positive it mirrors, so a
+    document that is a positive for one query and a mined negative for another
+    never lands in the denominator of the query that knows it as relevant.  A
+    plain string negative keeps a namespaced key that can never match a
+    positive.
+    """
+    raw = row.get("negatives")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("negatives must be a list of documents")
+    references: list[tuple[str, str]] = []
+    for index, item in enumerate(raw):
+        text: str | None = None
+        key: str | None = None
+        if isinstance(item, str):
+            text = item
+        elif isinstance(item, dict):
+            candidate = item.get("text")
+            if isinstance(candidate, str):
+                text = candidate
+            if "source" in item and "source_id" in item:
+                key = _identity_key(item["source"], item["source_id"])
+        if text is None:
+            raise ValueError("negatives must be documents")
+        if not text.strip():
+            raise ValueError("negative documents must not be empty")
+        if key is None:
+            key = _negative_document_key(
+                row.get("source", "unknown"), row.get("source_id", "unknown"), index
+            )
+        references.append((text, key))
+    return tuple(references)
+
+
+def read_negative_texts(row: dict[str, Any]) -> tuple[str, ...]:
+    """Read the optional per-record negatives as document texts."""
+    return tuple(text for text, _ in read_negative_references(row))
+
+
+def _negative_document_key(source: object, source_id: object, index: int) -> str:
+    """Namespace a negative document so it can never match a positive key.
+
+    Document keys are two-element lists, so a four-element negative key can
+    never collide with one.
+    """
+    return json.dumps(
+        ["negative", str(source), str(source_id), index],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _load_pairs(path: Path) -> list[PairRecord]:
     pairs = []
     with path.open(encoding="utf-8") as handle:
         for line in handle:
             row = json.loads(line)
             query_key = _identity_key(row["source"], _query_identifier(row))
             document_key = _identity_key(row["source"], row["source_id"])
-            pairs.append((row["query"], row["positive"], query_key, document_key))
+            negatives = read_negative_references(row)
+            pairs.append((row["query"], row["positive"], query_key, document_key, negatives))
     if not pairs:
         raise ValueError("training pair file is empty")
     return pairs
 
 
 def _relevance_by_query(
-    pairs: list[tuple[str, str, str, str]],
+    pairs: Sequence[Sequence[Any]],
 ) -> dict[str, set[str]]:
+    """Collect the known relevance edges; records may carry extra fields."""
     relevance: dict[str, set[str]] = {}
-    for _, _, query_key, document_key in pairs:
+    for pair in pairs:
+        query_key, document_key = pair[2], pair[3]
         relevance.setdefault(query_key, set()).add(document_key)
     return relevance
 
@@ -138,11 +261,17 @@ def _multi_positive_loss(
     document_keys: list[str],
     relevance_by_query: dict[str, set[str]] | None = None,
 ):
-    """InfoNCE that preserves known many-to-many query/document relevance."""
+    """InfoNCE that preserves known many-to-many query/document relevance.
+
+    The score matrix may be rectangular: extra document columns (hard
+    negatives) join the denominator of the query-to-document direction, while
+    the document-to-query direction keeps the positive-only sub-matrix, so the
+    original square objective is untouched when no negatives are present.
+    """
     import torch
 
     if scores.ndim != 2 or scores.shape != (len(query_keys), len(document_keys)):
-        raise ValueError("scores must be square with one row per query/document pair")
+        raise ValueError("scores must have one row per query and one column per document")
     positive_mask = _positive_mask(
         query_keys,
         document_keys,
@@ -157,7 +286,116 @@ def _multi_positive_loss(
         )
         return -positive_log_probability.mean()
 
-    return (direction(scores, positive_mask) + direction(scores.T, positive_mask.T)) / 2
+    documents_with_positives = positive_mask.any(dim=0)
+    if bool(documents_with_positives.all()):
+        return (direction(scores, positive_mask) + direction(scores.T, positive_mask.T)) / 2
+    positive_scores = scores[:, documents_with_positives]
+    positive_only_mask = positive_mask[:, documents_with_positives]
+    return (
+        direction(scores, positive_mask) + direction(positive_scores.T, positive_only_mask.T)
+    ) / 2
+
+
+def _collate_pairs(rows: list[PairRecord]) -> list[PairRecord]:
+    """Keep the batch rows intact so ragged negative lists are not truncated."""
+    return list(rows)
+
+
+def _as_backend_array(values: Sequence[float], reference: Any) -> Any:
+    """Return ``values`` in the same backend as ``reference``."""
+    if hasattr(reference, "detach"):
+        import torch
+
+        return torch.tensor(list(values), dtype=reference.dtype, device=reference.device)
+    return np.asarray(values, dtype=float)
+
+
+def _log_softmax(row: Any) -> Any:
+    """Log-softmax of one row of scores."""
+    shifted = row - backend_max(row)
+    return shifted - backend_log(backend_sum(backend_exp(shifted)))
+
+
+def _teacher_kl_divergence(
+    student_rows: Sequence[Any],
+    teacher_rows: Sequence[Sequence[float]],
+    teacher_temperature: float = 1.0,
+) -> Any:
+    """KL(teacher || student) averaged over the query rows of the batch."""
+    if len(student_rows) != len(teacher_rows):
+        raise ValueError("student and teacher rows must have the same length")
+    if not student_rows:
+        raise ValueError("the teacher divergence needs at least one query row")
+    total: Any = None
+    for student_row, teacher_row in zip(student_rows, teacher_rows, strict=True):
+        teacher_values = _as_backend_array(teacher_row, student_row)
+        teacher_log_probabilities = _log_softmax(teacher_values / teacher_temperature)
+        student_log_probabilities = _log_softmax(student_row)
+        probabilities = backend_exp(teacher_log_probabilities)
+        row_divergence = backend_sum(
+            probabilities * (teacher_log_probabilities - student_log_probabilities)
+        )
+        total = row_divergence if total is None else total + row_divergence
+    return total / len(student_rows)
+
+
+def _distillation_loss(
+    base_loss: Any,
+    student_rows: Sequence[Any],
+    teacher_rows: Sequence[Sequence[float]],
+    *,
+    teacher_kl_weight: float,
+    teacher_temperature: float = 1.0,
+) -> Any:
+    """Add the optional teacher KL term to the embed objective.
+
+    A zero weight returns the base objective untouched, so the embed path keeps
+    its original behaviour while distillation is switched off.
+    """
+    if teacher_kl_weight <= 0:
+        return base_loss
+    divergence = _teacher_kl_divergence(student_rows, teacher_rows, teacher_temperature)
+    return base_loss + teacher_kl_weight * divergence
+
+
+def _teacher_candidate_rows(
+    teacher: Any,
+    queries: list[str],
+    positives: list[str],
+    negatives_by_row: list[list[str]],
+    scores: Any,
+    batch_size: int,
+) -> tuple[list[Any], list[list[float]]]:
+    """Collect the student and teacher distributions over each query's candidates.
+
+    Both distributions must share a support, so every query contributes its own
+    positive plus the negatives attached to it, never the whole in-batch matrix.
+    """
+    student_rows: list[Any] = []
+    teacher_rows: list[list[float]] = []
+    offset = batch_size
+    for index, query in enumerate(queries):
+        negatives = negatives_by_row[index]
+        columns = [index, *range(offset, offset + len(negatives))]
+        offset += len(negatives)
+        pairs = [(query, positives[index])]
+        pairs.extend((query, negative) for negative in negatives)
+        teacher_rows.append([float(score) for score in teacher(pairs)])
+        student_rows.append(scores[index, columns])
+    return student_rows, teacher_rows
+
+
+def _teacher_scorer(config: TrainConfig, device: str) -> Any:
+    """Build the teacher callable used by the distillation term."""
+    if not config.teacher_model_id:
+        raise ValueError("teacher_kl_weight requires teacher_model_id to name the teacher")
+    from .reranker import Qwen3RerankerScorer
+
+    return Qwen3RerankerScorer(
+        config.teacher_model_id,
+        revision=config.teacher_model_revision or "main",
+        device=device,
+    )
 
 
 def train(
@@ -174,13 +412,26 @@ def train(
     from transformers import get_linear_schedule_with_warmup
 
     config = TrainConfig.load(config_path)
+    if config.model_type not in {"embed", "rerank"}:
+        raise ValueError(f"unknown model_type {config.model_type!r}; expected embed or rerank")
+    if config.model_type == "rerank":
+        # The rerank mode owns its own loop and receipt; it does not yet track
+        # to W&B or run the embedding validation split.
+        from .reranker import train_reranker
+
+        return train_reranker(pairs_path, output_dir, config, device)
     tracking = tracking or TrackingConfig()
     random.seed(config.seed)
     np.random.seed(config.seed)
     torch.manual_seed(config.seed)
     pairs = _load_pairs(pairs_path)
     relevance_by_query = _relevance_by_query(pairs)
-    loader = DataLoader(cast(Any, pairs), batch_size=config.batch_size, shuffle=True)
+    loader = DataLoader(
+        cast(Any, pairs),
+        batch_size=config.batch_size,
+        shuffle=True,
+        collate_fn=_collate_pairs,
+    )
     encoder = EmbeddingEncoder(config.model_id, config.model_revision, device)
     if config.precision in {"fp16", "bf16"} and encoder.device_type != "cuda":
         raise ValueError("fp16 and bf16 training require a CUDA or ROCm device")
@@ -193,6 +444,9 @@ def train(
         torch.set_float32_matmul_precision("high")
         torch.cuda.reset_peak_memory_stats(encoder.device)
     encoder.model.train()
+    teacher = None
+    if config.teacher_kl_weight > 0:
+        teacher = _teacher_scorer(config, device)
     # Fused AdamW is a useful NVIDIA default, but its support varies across
     # ROCm device families and PyTorch builds. Prefer the portable implementation
     # until the exact AMD target has been probed.
@@ -252,10 +506,13 @@ def train(
     try:
         for epoch in range(config.epochs):
             for batch_index, batch in enumerate(loader, 1):
-                queries = list(batch[0])
-                positives = list(batch[1])
-                query_keys = list(batch[2])
-                document_keys = list(batch[3])
+                queries = [row[0] for row in batch]
+                positives = [row[1] for row in batch]
+                query_keys = [row[2] for row in batch]
+                document_keys = [row[3] for row in batch]
+                batch_negatives = [row[4] for row in batch]
+                negative_texts = [text for row in batch_negatives for text, _ in row]
+                negative_keys = [key for row in batch_negatives for _, key in row]
                 with torch.autocast(
                     device_type=encoder.device_type,
                     dtype=amp_dtype,
@@ -267,9 +524,34 @@ def train(
                     positive_embeddings = encoder.encode_torch(
                         positives, config.max_length, prompt_name="document"
                     )
-                    scores = query_embeddings @ positive_embeddings.T / config.temperature
+                    if negative_texts:
+                        negative_embeddings = encoder.encode_torch(
+                            negative_texts, config.max_length, prompt_name="document"
+                        )
+                        document_embeddings = torch.cat(
+                            [positive_embeddings, negative_embeddings], dim=0
+                        )
+                    else:
+                        document_embeddings = positive_embeddings
+                    scores = query_embeddings @ document_embeddings.T / config.temperature
                     raw_loss = _multi_positive_loss(
-                        scores, query_keys, document_keys, relevance_by_query
+                        scores, query_keys, document_keys + negative_keys, relevance_by_query
+                    )
+                if teacher is not None:
+                    student_rows, teacher_rows = _teacher_candidate_rows(
+                        teacher,
+                        queries,
+                        positives,
+                        [texts for texts, _ in batch_negatives],
+                        scores,
+                        len(queries),
+                    )
+                    raw_loss = _distillation_loss(
+                        raw_loss,
+                        student_rows,
+                        teacher_rows,
+                        teacher_kl_weight=config.teacher_kl_weight,
+                        teacher_temperature=config.teacher_temperature,
                     )
                 accumulated_loss += float(raw_loss.detach().cpu())
                 loss = raw_loss / config.gradient_accumulation_steps
@@ -371,7 +653,7 @@ def train(
         "cuda_version": torch.version.cuda,
         "fused_optimizer": fused_optimizer,
         "fp16_overflow_count": overflow_count,
-        "pooling": "cls",
+        "pooling": encoder.pooling_mode,
         "prompts": {
             "query": encoder.model.prompts["query"],
             "document": encoder.model.prompts["document"],

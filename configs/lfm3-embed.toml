@@ -1,0 +1,33 @@
+# LFM3-1.7B-Base packaged as a Sentence Transformers embedding layout.
+#
+# Build the packaged directory on the compute host first:
+#   python scripts/package_lfm3_st.py \
+#     /home/kearm/models/LFM3-1.7B-Base \
+#     /home/kearm/models/LFM3-1.7B-Base-st \
+#     2048
+#
+# Pooling mode: lasttoken, declared by the packaged directory's
+# 1_Pooling/config.json (pooling_mode_lasttoken = true). It is not a TOML
+# field here because TrainConfig rejects unknown keys.
+#
+# Train and evaluate with the existing data and eval paths:
+#   lfm25-embed train data/splits/train.jsonl \
+#     --config configs/lfm3-embed.toml \
+#     --output models/lfm3-embeddings \
+#     --validation-pairs data/splits/dev.jsonl
+#   lfm25-embed evaluate models/lfm3-embeddings \
+#     data/splits/test.jsonl --output artifacts/lfm3-evaluation.json
+model_id = "/home/kearm/models/LFM3-1.7B-Base-st"
+model_revision = "main"
+max_length = 512
+batch_size = 32
+learning_rate = 0.00002
+weight_decay = 0.1
+warmup_ratio = 0.1
+epochs = 1
+temperature = 0.05
+gradient_accumulation_steps = 1
+seed = 42
+max_steps = 1000
+log_every_steps = 10
+precision = "bf16"
