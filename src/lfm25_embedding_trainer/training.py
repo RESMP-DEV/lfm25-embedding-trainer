@@ -17,6 +17,10 @@ import numpy as np
 from .data import _query_identifier
 from .modeling import EmbeddingEncoder
 
+OPTIMIZER_ADAMW = "adamw"
+OPTIMIZER_ADAMW8BIT = "adamw8bit"
+SUPPORTED_OPTIMIZERS: tuple[str, ...] = (OPTIMIZER_ADAMW, OPTIMIZER_ADAMW8BIT)
+
 
 @dataclass(slots=True)
 class TrainConfig:
@@ -43,6 +47,14 @@ class TrainConfig:
     rerank_instruction: str | None = None
     rerank_max_negatives: int = 8
     gradient_checkpointing: bool = False
+    optimizer: str = OPTIMIZER_ADAMW
+
+    def __post_init__(self) -> None:
+        if self.optimizer not in SUPPORTED_OPTIMIZERS:
+            raise ValueError(
+                f"unknown optimizer {self.optimizer!r}; "
+                f"supported optimizers: {', '.join(SUPPORTED_OPTIMIZERS)}"
+            )
 
     @classmethod
     def load(cls, path: Path) -> TrainConfig:
@@ -405,6 +417,70 @@ def _teacher_scorer(config: TrainConfig, device: str) -> Any:
     )
 
 
+def build_optimizer(
+    config: TrainConfig,
+    parameters: Any,
+    *,
+    fused_allowed: bool,
+) -> Any:
+    """Build the optimizer named by ``config.optimizer``.
+
+    ``adamw`` is the torch AdamW the trainer has always used, with the fused
+    kernel selected on NVIDIA hardware.  ``adamw8bit`` keeps the same update
+    rule but stores the first and second moments as 8-bit blocks, which is
+    what lets a 1.7B full fine-tune fit a 16 GB card: every optimizer moment
+    costs one byte per parameter instead of four.
+    """
+    if config.optimizer == OPTIMIZER_ADAMW8BIT:
+        return _build_adamw8bit_optimizer(config, parameters)
+    if config.optimizer == OPTIMIZER_ADAMW:
+        return _build_torch_adamw_optimizer(config, parameters, fused_allowed=fused_allowed)
+    raise ValueError(
+        f"unknown optimizer {config.optimizer!r}; "
+        f"supported optimizers: {', '.join(SUPPORTED_OPTIMIZERS)}"
+    )
+
+
+def _build_torch_adamw_optimizer(
+    config: TrainConfig,
+    parameters: Any,
+    *,
+    fused_allowed: bool,
+) -> Any:
+    """Build the torch AdamW optimizer, fused where the accelerator allows it."""
+    from torch.optim import AdamW
+
+    return AdamW(
+        parameters,
+        lr=config.learning_rate,
+        weight_decay=config.weight_decay,
+        fused=fused_allowed,
+    )
+
+
+def _build_adamw8bit_optimizer(config: TrainConfig, parameters: Any) -> Any:
+    """Build the bitsandbytes 8-bit AdamW optimizer.
+
+    The update rule matches torch AdamW and only the stored moments are
+    quantized.  bitsandbytes has no fused kernel, so no ``fused`` flag is
+    passed.
+    """
+    try:
+        from bitsandbytes import optim as bnb_optim  # ty: ignore[unresolved-import]
+    except ImportError as exc:
+        raise ImportError(
+            "the adamw8bit optimizer needs the bitsandbytes package on the training host"
+        ) from exc
+
+    return bnb_optim.AdamW8bit(
+        parameters,
+        lr=config.learning_rate,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+        weight_decay=config.weight_decay,
+    )
+
+
 def train(
     pairs_path: Path,
     output_dir: Path,
@@ -414,7 +490,6 @@ def train(
     validation_pairs_path: Path | None = None,
 ) -> dict[str, Any]:
     import torch
-    from torch.optim import AdamW
     from torch.utils.data import DataLoader
     from transformers import get_linear_schedule_with_warmup
 
@@ -468,11 +543,10 @@ def train(
     # ROCm device families and PyTorch builds. Prefer the portable implementation
     # until the exact AMD target has been probed.
     fused_optimizer = encoder.accelerator == "cuda"
-    optimizer = AdamW(
+    optimizer = build_optimizer(
+        config,
         encoder.model.parameters(),
-        lr=config.learning_rate,
-        weight_decay=config.weight_decay,
-        fused=fused_optimizer,
+        fused_allowed=fused_optimizer,
     )
     scaler = torch.amp.GradScaler(
         "cuda",
@@ -668,6 +742,7 @@ def train(
         "torch_version": torch.__version__,
         "hip_version": torch.version.hip,
         "cuda_version": torch.version.cuda,
+        "optimizer": config.optimizer,
         "fused_optimizer": fused_optimizer,
         "fp16_overflow_count": overflow_count,
         "pooling": encoder.pooling_mode,

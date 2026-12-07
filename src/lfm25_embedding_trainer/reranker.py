@@ -24,6 +24,7 @@ from .training import (
     backend_exp,
     backend_mean,
     backend_softplus,
+    build_optimizer,
     read_negative_texts,
 )
 
@@ -372,7 +373,6 @@ def train_reranker(
     relevant pair and its negatives as rejected pairs.
     """
     import torch
-    from torch.optim import AdamW
     from transformers import (
         AutoModelForCausalLM,
         AutoTokenizer,
@@ -423,11 +423,10 @@ def train_reranker(
     # Fused AdamW is a useful NVIDIA default, but its support varies across
     # ROCm device families and PyTorch builds, so it stays CUDA-only.
     fused_optimizer = accelerator_backend(torch, resolved_device) == "cuda"
-    optimizer = AdamW(
+    optimizer = build_optimizer(
+        config,
         model.parameters(),
-        lr=config.learning_rate,
-        weight_decay=config.weight_decay,
-        fused=fused_optimizer,
+        fused_allowed=fused_optimizer,
     )
     batches = _batches(triples, config.batch_size)
     available_steps = len(batches) * config.epochs
@@ -511,6 +510,7 @@ def train_reranker(
         "device": resolved_device,
         "torch_version": torch.__version__,
         "model_dtype": str(load_dtype),
+        "optimizer": config.optimizer,
         "fused_optimizer": fused_optimizer,
         "gradient_checkpointing": bool(getattr(config, "gradient_checkpointing", False)),
         "peak_memory_allocated_bytes": (
