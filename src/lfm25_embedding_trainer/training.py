@@ -42,6 +42,7 @@ class TrainConfig:
     teacher_temperature: float = 1.0
     rerank_instruction: str | None = None
     rerank_max_negatives: int = 8
+    gradient_checkpointing: bool = False
 
     @classmethod
     def load(cls, path: Path) -> TrainConfig:
@@ -450,6 +451,16 @@ def train(
         torch.set_float32_matmul_precision("high")
         torch.cuda.reset_peak_memory_stats(encoder.device)
     encoder.model.train()
+    if config.gradient_checkpointing:
+        # Trading compute for memory: a 24 GB card cannot hold a 1.7B full
+        # fine-tune with AdamW at a useful batch size without it, and batch 1 is
+        # not a fallback because in-batch negatives disappear and the gradient is
+        # exactly zero.
+        for module in encoder.model.modules():
+            enable = getattr(module, "gradient_checkpointing_enable", None)
+            if enable is not None:
+                enable()
+                break
     teacher = None
     if config.teacher_kl_weight > 0:
         teacher = _teacher_scorer(config, device)
