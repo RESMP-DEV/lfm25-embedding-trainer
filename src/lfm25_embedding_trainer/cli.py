@@ -8,6 +8,7 @@ import typer
 
 from .data import link_retrieval_pairs, prepare_pairs, read_jsonl, validate_pairs
 from .evaluation import evaluate as evaluate_model
+from .evaluation import evaluate_reranker as evaluate_reranker_model
 from .modeling import EmbeddingEncoder
 from .splitting import sample_pairs_by_source, split_pairs
 from .sweep import run_sweep
@@ -200,6 +201,48 @@ def evaluate(
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     typer.echo(json.dumps(metrics, indent=2))
+
+
+@app.command("rerank-evaluate")
+def rerank_evaluate(
+    model: str,
+    pairs: Path,
+    retriever: str | None = typer.Option(
+        None, help="optional dense encoder checkpoint or Hub model used to select top-k candidates"
+    ),
+    top_k: Annotated[int, typer.Option(min=1)] = 50,
+    candidate_corpus: Path | None = None,
+    corpus_mode: str = typer.Option(
+        "augment", help="augment adds the pool to the positives, replace uses the pool"
+    ),
+    batch_size: Annotated[int, typer.Option(min=1)] = 16,
+    device: str = "auto",
+    output: Path = Path("artifacts/rerank_evaluation.json"),
+) -> None:
+    """Evaluate a yes/no-logit reranker with MRR and Recall@1/5/10."""
+    if corpus_mode not in {"augment", "replace"}:
+        raise typer.BadParameter("must be augment or replace", param_hint="corpus-mode")
+    from .reranker import Qwen3RerankerScorer
+
+    scorer = Qwen3RerankerScorer(model, device=device, batch_size=batch_size)
+    encoder = None
+    if retriever is not None:
+        from .modeling import EmbeddingEncoder
+
+        encoder = EmbeddingEncoder(retriever, device=device)
+    report = evaluate_reranker_model(
+        scorer,
+        pairs,
+        encoder=encoder,
+        top_k=top_k,
+        candidate_corpus=candidate_corpus,
+        corpus_mode=corpus_mode,
+        batch_size=batch_size,
+        device=device,
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    typer.echo(json.dumps(report, indent=2))
 
 
 @app.command("embed")

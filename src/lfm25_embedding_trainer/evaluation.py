@@ -62,6 +62,12 @@ class Encoder(Protocol):
     ) -> np.ndarray: ...
 
 
+class RerankerScorer(Protocol):
+    """A cross-encoder that scores (query, document) pairs by relevance."""
+
+    def score_pairs(self, pairs: Sequence[tuple[str, str]]) -> Sequence[float]: ...
+
+
 @dataclass(frozen=True)
 class _EvaluationData:
     documents: dict[DocumentKey, str]
@@ -159,6 +165,17 @@ def _aggregate(records: Sequence[Mapping[str, Any]], ks: Sequence[int]) -> dict[
             np.mean([record["hits"][k] / record["relevant"] for record in records])
         )
     return metrics
+
+
+def _num_candidates_summary(counts: Sequence[int]) -> dict[str, float]:
+    values = np.asarray(counts, dtype=np.float64)
+    return {
+        "min": float(values.min()),
+        "mean": float(np.mean(values)),
+        "median": float(np.median(values)),
+        "max": float(values.max()),
+        "total_scored_pairs": float(values.sum()),
+    }
 
 
 def evaluate_retrieval(
@@ -272,6 +289,169 @@ def evaluate_retrieval(
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
+
+
+def evaluate_reranker(
+    scorer: RerankerScorer,
+    pairs_path: Path,
+    *,
+    encoder: Encoder | None = None,
+    top_k: int = 50,
+    candidate_corpus: Path | None = None,
+    corpus_mode: Literal["augment", "replace"] = "augment",
+    batch_size: int = 16,
+    device: str | None = None,
+) -> dict[str, Any]:
+    """Rank a candidate pool with a cross-encoder and report retrieval metrics.
+
+    With an encoder, every query gets its dense top-k candidates plus all of its known
+    positives. Without an encoder, every query is ranked over the full candidate pool
+    (either ``candidate_corpus`` or the labeled positives from ``pairs_path``).
+    ``device`` is accepted for callers that construct ``scorer`` and ``encoder``; this
+    function does not move runtime models.
+    """
+    del device
+    rows = list(read_jsonl(pairs_path))
+    if not rows:
+        raise ValueError("evaluation pair file is empty")
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    if top_k < 1:
+        raise ValueError("top_k must be positive")
+    if corpus_mode not in {"augment", "replace"}:
+        raise ValueError("corpus_mode must be augment or replace")
+
+    data = _load_pairs(rows)
+    corpus, pool_documents = _build_corpus(
+        data.documents, data.relevant, candidate_corpus, corpus_mode
+    )
+    corpus_ids = list(corpus)
+    corpus_texts = list(corpus.values())
+    corpus_index = {key: index for index, key in enumerate(corpus_ids)}
+    query_ids = list(data.queries)
+
+    candidate_keys: list[list[DocumentKey]] = []
+    if encoder is not None:
+        document_vectors = np.concatenate(
+            [
+                encoder.encode(corpus_texts[start : start + batch_size], prompt_name="document")
+                for start in range(0, len(corpus_texts), batch_size)
+            ]
+        )
+        query_vectors = np.concatenate(
+            [
+                encoder.encode(
+                    [data.queries[query_id] for query_id in query_ids[start : start + batch_size]],
+                    prompt_name="query",
+                )
+                for start in range(0, len(query_ids), batch_size)
+            ]
+        )
+        for query_vector, query_id in zip(query_vectors, query_ids, strict=True):
+            order = np.argsort(-(document_vectors @ query_vector), kind="stable")[:top_k]
+            selected_indices = {int(index) for index in order}
+            selected_indices.update(corpus_index[key] for key in data.relevant[query_id])
+            candidate_keys.append([corpus_ids[index] for index in sorted(selected_indices)])
+    else:
+        candidate_keys = [list(corpus_ids) for _ in query_ids]
+
+    pairs: list[tuple[str, str]] = []
+    candidate_offsets: list[int] = []
+    for query_id, candidates in zip(query_ids, candidate_keys, strict=True):
+        candidate_offsets.append(len(pairs))
+        query_text = data.queries[query_id]
+        pairs.extend((query_text, corpus[key]) for key in candidates)
+
+    scores: list[float] = []
+    for start in range(0, len(pairs), batch_size):
+        chunk = pairs[start : start + batch_size]
+        chunk_scores = [float(score) for score in scorer.score_pairs(chunk)]
+        if len(chunk_scores) != len(chunk):
+            raise ValueError("scorer.score_pairs must return one score per pair")
+        scores.extend(chunk_scores)
+
+    cutoffs = (1, 5, 10)
+    records: list[dict[str, Any]] = []
+    for query_id, candidates, offset, candidate_count in zip(
+        query_ids,
+        candidate_keys,
+        candidate_offsets,
+        (len(keys) for keys in candidate_keys),
+        strict=True,
+    ):
+        query_scores = np.asarray(scores[offset : offset + candidate_count], dtype=np.float64)
+        order = np.argsort(-query_scores, kind="stable")
+        inverse_order = np.empty_like(order)
+        inverse_order[order] = np.arange(len(order))
+        relevant_documents = data.relevant[query_id]
+        candidate_index = {key: index for index, key in enumerate(candidates)}
+        ranks = {key: int(inverse_order[candidate_index[key]]) + 1 for key in relevant_documents}
+        records.append(
+            {
+                "query": query_id,
+                "source": query_id[0],
+                "best_rank": min(ranks.values()),
+                "relevant": len(relevant_documents),
+                "candidate_count": candidate_count,
+                "hits": {k: sum(rank <= k for rank in ranks.values()) for k in cutoffs},
+            }
+        )
+
+    metrics = _aggregate(records, cutoffs)
+    per_source_records: dict[str, list[Mapping[str, Any]]] = {}
+    for record in records:
+        per_source_records.setdefault(record["source"], []).append(record)
+    per_source: dict[str, Any] = {}
+    for source in sorted(per_source_records):
+        source_records = per_source_records[source]
+        source_metrics = _aggregate(source_records, cutoffs)
+        source_metrics["relevant_documents"] = float(
+            len({key for record in source_records for key in data.relevant[record["query"]]})
+        )
+        source_metrics["candidate_documents"] = float(
+            sum(1 for key in corpus_ids if key[0] == source)
+        )
+        source_metrics["scored_pairs"] = float(
+            sum(int(record["candidate_count"]) for record in source_records)
+        )
+        per_source[source] = source_metrics
+
+    documents_per_source: dict[str, int] = {}
+    for source, _ in corpus_ids:
+        documents_per_source[source] = documents_per_source.get(source, 0) + 1
+    relevant_documents = {key for documents in data.relevant.values() for key in documents}
+
+    return {
+        "generated_by": "lfm25_embedding_trainer.evaluation.evaluate_reranker",
+        "metric_definitions": dict(METRIC_DEFINITIONS),
+        "dataset": {
+            "pairs_path": str(pairs_path),
+            "pair_rows": data.rows,
+            "queries": len(data.queries),
+            "relevant_pairs": sum(len(documents) for documents in data.relevant.values()),
+            "relevant_documents": len(relevant_documents),
+            "sources": len(per_source_records),
+            "scorer": type(scorer).__name__,
+        },
+        "candidate_corpus": {
+            "path": str(candidate_corpus) if candidate_corpus is not None else None,
+            "mode": corpus_mode if candidate_corpus is not None else "positives_only",
+            "documents": len(corpus_ids),
+            "pool_documents": pool_documents,
+            "distractors": len(set(corpus_ids) - relevant_documents),
+            "documents_per_source": dict(sorted(documents_per_source.items())),
+        },
+        "retriever": {
+            "provided": encoder is not None,
+            "top_k": top_k if encoder is not None else None,
+        },
+        "ks": list(cutoffs),
+        "metrics": metrics,
+        "per_source": per_source,
+        "num_candidates_per_query": _num_candidates_summary(
+            [int(record["candidate_count"]) for record in records]
+        ),
+    }
 
 
 def evaluate(model: Encoder, pairs_path: Path, batch_size: int = 32) -> dict[str, float]:
