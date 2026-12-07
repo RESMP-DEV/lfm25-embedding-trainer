@@ -6,7 +6,7 @@ import inspect
 import io
 import shutil
 import tokenize
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from types import MethodType
 from typing import Any, Literal, cast
@@ -317,8 +317,99 @@ def accelerator_backend(torch_module: Any, device: str) -> str:
     return device_type(device)
 
 
+FP16_DTYPE_NAME = "torch.float16"
+
+
+def resolve_load_dtype(config: Any, device_type: str, torch_module: Any) -> Any | None:
+    """Return the dtype the encoder has to load its weights in.
+
+    The packaged base model and every saved checkpoint are bf16, so an fp16
+    run has to load the weights in fp16: the fp16 GradScaler cannot unscale
+    bf16 gradients. Every other precision keeps the checkpoint's native dtype.
+    """
+    if getattr(config, "precision", None) != "fp16":
+        return None
+    if device_type != "cuda":
+        return None
+    return torch_module.float16
+
+
+def _dtype_matches(dtype: Any, expected: Any) -> bool:
+    """Compare two dtypes by value first and by name second."""
+    if dtype == expected:
+        return True
+    return str(dtype) == str(expected)
+
+
+def enforce_precision_dtypes(
+    config: Any,
+    parameters: Iterable[Any],
+    expected_dtype: Any = None,
+) -> None:
+    """Raise when fp16 training would run on parameters that are not fp16.
+
+    bf16 weights produce bf16 gradients, and the fp16 GradScaler cannot
+    unscale those, so torch fails deep inside the optimizer step. This guard
+    names the offending dtype and the fix instead.
+    """
+    if getattr(config, "precision", None) != "fp16":
+        return
+    expected = FP16_DTYPE_NAME if expected_dtype is None else expected_dtype
+    mismatched = sorted(
+        {
+            str(getattr(parameter, "dtype", ""))
+            for parameter in parameters
+            if not _dtype_matches(getattr(parameter, "dtype", None), expected)
+        }
+    )
+    if not mismatched:
+        return
+    raise ValueError(
+        f"precision='fp16' requires fp16 parameters, but the encoder holds "
+        f"{', '.join(mismatched)} parameters; construct EmbeddingEncoder with "
+        f"load_dtype=torch.float16 so the weights and the gradients are fp16"
+    )
+
+
+def load_sentence_transformer(
+    model_id: str,
+    *,
+    revision: str,
+    device: str,
+    loader: Any,
+    load_dtype: Any | None = None,
+) -> Any:
+    """Build the SentenceTransformer, optionally loading the weights in ``load_dtype``.
+
+    ``load_dtype`` reaches the Hugging Face loader as ``dtype``, which
+    transformers 5.x accepts on ``from_pretrained``. Without it the checkpoint
+    keeps its native dtype, which is what the bf16 checkpoints need.
+    """
+    model_kwargs: dict[str, Any] = {
+        # transformers 5.x asks the kernels package to swap LFM3's conv
+        # layers for a fused kernel whose forward signature does not match,
+        # and raises when the package is absent. Stay on the eager path.
+        "use_kernels": False,
+    }
+    if load_dtype is not None:
+        model_kwargs["dtype"] = load_dtype
+    return loader(
+        model_id,
+        revision=revision,
+        trust_remote_code=True,
+        device=device,
+        model_kwargs=model_kwargs,
+        config_kwargs={"use_kernels": False},
+    )
+
+
 class EmbeddingEncoder:
-    """Prompt-aware embedding checkpoint with a configurable pooling mode."""
+    """Prompt-aware embedding checkpoint with a configurable pooling mode.
+
+    ``load_dtype`` overrides the checkpoint's native dtype at load time. It
+    stays ``None`` for the bf16 checkpoints, whose native dtype already is the
+    dtype the trainer wants.
+    """
 
     def __init__(
         self,
@@ -327,6 +418,7 @@ class EmbeddingEncoder:
         device: str = "auto",
         pooling_mode: PoolingMode | None = None,
         required_prompts: Sequence[str] = REQUIRED_PROMPTS,
+        load_dtype: Any | None = None,
     ) -> None:
         import torch
         from sentence_transformers import SentenceTransformer
@@ -335,16 +427,12 @@ class EmbeddingEncoder:
         self.device = resolve_device(device)
         self.device_type = device_type(self.device)
         self.accelerator = accelerator_backend(torch, self.device)
-        self.model = SentenceTransformer(
+        self.model = load_sentence_transformer(
             model_id,
             revision=revision,
-            trust_remote_code=True,
             device=self.device,
-            # transformers 5.x asks the kernels package to swap LFM3's conv
-            # layers for a fused kernel whose forward signature does not match,
-            # and raises when the package is absent. Stay on the eager path.
-            model_kwargs={"use_kernels": False},
-            config_kwargs={"use_kernels": False},
+            loader=SentenceTransformer,
+            load_dtype=load_dtype,
         )
         _patch_shortconv_seq_idx(self.model)
         maximum_length = self.model.max_seq_length

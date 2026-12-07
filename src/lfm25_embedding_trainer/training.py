@@ -15,7 +15,12 @@ from typing import Any, Literal, cast
 import numpy as np
 
 from .data import _query_identifier
-from .modeling import EmbeddingEncoder
+from .modeling import (
+    EmbeddingEncoder,
+    enforce_precision_dtypes,
+    resolve_device,
+    resolve_load_dtype,
+)
 
 OPTIMIZER_ADAMW = "adamw"
 OPTIMIZER_ADAMW8BIT = "adamw8bit"
@@ -514,7 +519,19 @@ def train(
         shuffle=True,
         collate_fn=_collate_pairs,
     )
-    encoder = EmbeddingEncoder(config.model_id, config.model_revision, device)
+    # The packaged base model and every saved checkpoint are bf16, and the
+    # encoder loads them in their native dtype, so an fp16 run has to load the
+    # weights in fp16: bf16 gradients cannot be unscaled by the fp16
+    # GradScaler. The other precisions keep the checkpoint's native dtype.
+    resolved_device = resolve_device(device)
+    device_type = resolved_device.partition(":")[0]
+    load_dtype = resolve_load_dtype(config, device_type, torch)
+    encoder = EmbeddingEncoder(
+        config.model_id,
+        config.model_revision,
+        resolved_device,
+        load_dtype=load_dtype,
+    )
     if config.precision in {"fp16", "bf16"} and encoder.device_type != "cuda":
         raise ValueError("fp16 and bf16 training require a CUDA or ROCm device")
     if config.precision == "bf16":
@@ -522,6 +539,10 @@ def train(
             bf16_supported = torch.cuda.is_bf16_supported()
         if not bf16_supported:
             raise ValueError("bf16 is not supported by this device; use fp16 or fp32")
+    # A checkpoint that is not fp16 produces gradients the fp16 GradScaler
+    # cannot unscale, so name the dtype and the fix here instead of letting
+    # torch fail inside the optimizer step.
+    enforce_precision_dtypes(config, encoder.model.parameters(), expected_dtype=torch.float16)
     if encoder.device_type == "cuda":
         torch.set_float32_matmul_precision("high")
         torch.cuda.reset_peak_memory_stats(encoder.device)

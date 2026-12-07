@@ -12,6 +12,9 @@ from lfm25_embedding_trainer.modeling import (
     _patch_shortconv_seq_idx,
     accelerator_backend,
     device_type,
+    enforce_precision_dtypes,
+    load_sentence_transformer,
+    resolve_load_dtype,
 )
 
 
@@ -196,3 +199,93 @@ def test_patched_shortconv_covers_saved_checkpoints_seq_idx_shim() -> None:
     module.forward(hidden_states=7, seq_idx="packed")
     assert module.calls[-1] == {"past_key_values": None, "seq_idx": "packed"}
     assert _patch_shortconv_seq_idx(Model()) is False
+
+
+class _RecordingLoader:
+    """Stub of the SentenceTransformer loader that records its keyword arguments."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def __call__(self, model_id: str, **kwargs: Any) -> str:
+        self.calls.append((model_id, kwargs))
+        return model_id
+
+
+def test_load_dtype_is_forwarded_to_the_loader() -> None:
+    loader = _RecordingLoader()
+    load_sentence_transformer(
+        "some/embedding-model",
+        revision="main",
+        device="cuda",
+        loader=loader,
+        load_dtype="torch.float16",
+    )
+    model_id, kwargs = loader.calls[0]
+    assert model_id == "some/embedding-model"
+    assert kwargs["model_kwargs"]["dtype"] == "torch.float16"
+    assert kwargs["revision"] == "main"
+    assert kwargs["device"] == "cuda"
+    assert kwargs["trust_remote_code"] is True
+
+
+def test_default_load_dtype_leaves_the_dtype_kwarg_absent() -> None:
+    loader = _RecordingLoader()
+    load_sentence_transformer(
+        "some/embedding-model",
+        revision="main",
+        device="cpu",
+        loader=loader,
+    )
+    _, kwargs = loader.calls[0]
+    assert "dtype" not in kwargs["model_kwargs"]
+
+
+def test_fp16_on_cuda_resolves_the_fp16_load_dtype() -> None:
+    torch_module = SimpleNamespace(float16="torch.float16")
+    config = SimpleNamespace(precision="fp16")
+    assert resolve_load_dtype(config, "cuda", torch_module) == "torch.float16"
+
+
+def test_bf16_keeps_the_native_checkpoint_dtype() -> None:
+    torch_module = SimpleNamespace(float16="torch.float16")
+    config = SimpleNamespace(precision="bf16")
+    assert resolve_load_dtype(config, "cuda", torch_module) is None
+
+
+def test_fp32_keeps_the_native_checkpoint_dtype() -> None:
+    torch_module = SimpleNamespace(float16="torch.float16")
+    config = SimpleNamespace(precision="fp32")
+    assert resolve_load_dtype(config, "cuda", torch_module) is None
+
+
+def test_fp16_guard_rejects_bf16_parameters() -> None:
+    config = SimpleNamespace(precision="fp16")
+    parameters = [SimpleNamespace(dtype="torch.bfloat16")]
+    with pytest.raises(ValueError) as error:
+        enforce_precision_dtypes(config, parameters)
+    message = str(error.value)
+    assert "torch.bfloat16" in message
+    assert "load_dtype" in message
+
+
+def test_fp16_guard_accepts_fp16_parameters() -> None:
+    config = SimpleNamespace(precision="fp16")
+    enforce_precision_dtypes(config, [SimpleNamespace(dtype="torch.float16")])
+
+
+def test_fp16_guard_compares_an_explicit_expected_dtype() -> None:
+    config = SimpleNamespace(precision="fp16")
+    parameters = [SimpleNamespace(dtype="torch.float16")]
+    enforce_precision_dtypes(config, parameters, expected_dtype="torch.float16")
+    with pytest.raises(ValueError, match="torch.bfloat16"):
+        enforce_precision_dtypes(
+            config,
+            [SimpleNamespace(dtype="torch.bfloat16")],
+            expected_dtype="torch.float16",
+        )
+
+
+def test_fp16_guard_is_inert_for_other_precisions() -> None:
+    config = SimpleNamespace(precision="bf16")
+    enforce_precision_dtypes(config, [SimpleNamespace(dtype="torch.float32")])
