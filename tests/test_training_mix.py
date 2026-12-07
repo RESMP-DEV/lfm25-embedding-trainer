@@ -6,7 +6,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -87,6 +87,17 @@ CODESEARCHNET_ROW: dict[str, Any] = {
     "sha1": "abc123",
 }
 
+CODESEARCHNET_PARQUET_ROW: dict[str, Any] = {
+    "repository_name": "owner/project",
+    "func_path_in_repository": "src/thing.py",
+    "func_name": "thing",
+    "whole_func_string": "def thing(value):\n    return value + 1\n",
+    "func_code_string": "def thing(value):\n    return value + 1\n",
+    "func_documentation_string": "Add one to the value.",
+    "language": "python",
+    "split_name": "train",
+}
+
 FIXTURES: dict[str, dict[str, Any]] = {
     "fable": FABLE_ROW,
     "ms-marco": MS_MARCO_ROW,
@@ -136,6 +147,49 @@ def build_fable_rows(count: int) -> list[dict[str, Any]]:
         )
         rows.append(row)
     return rows
+
+
+def require_pyarrow() -> Any:
+    """Return the pyarrow module, or skip the test when pyarrow is not installed.
+
+    pyarrow is not a dependency of this repository, so the parquet tests run
+    only where the library happens to be installed.
+    """
+    return pytest.importorskip(
+        "pyarrow",
+        reason="pyarrow is not installed, the parquet reader cannot be exercised here",
+    )
+
+
+def build_codesearchnet_parquet_rows(
+    count: int, repository: str = "owner/project"
+) -> list[dict[str, Any]]:
+    """Build CodeSearchNet rows in the field shape of the parquet shards."""
+    rows: list[dict[str, Any]] = []
+    for index in range(count):
+        rows.append(
+            {
+                "repository_name": f"{repository}-{index % 2}",
+                "func_path_in_repository": f"src/module_{index}.py",
+                "func_name": f"function_{index}",
+                "whole_func_string": f"def function_{index}(value):\n    return value + {index}\n",
+                "func_code_string": f"def function_{index}(value):\n    return value + {index}\n",
+                "func_documentation_string": f"Return the value raised by {index}.",
+                "language": "python",
+                "split_name": "train",
+            }
+        )
+    return rows
+
+
+def write_parquet(path: Path, rows: list[dict[str, Any]]) -> Path:
+    """Write rows as a parquet file of several row groups and return the path."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    columns = {key: [row.get(key) for row in rows] for key in rows[0]}
+    pq.write_table(pa.table(columns), path, row_group_size=2)
+    return path
 
 
 def build_ms_marco_rows(count: int) -> list[dict[str, Any]]:
@@ -496,6 +550,176 @@ def test_hf_spec_without_the_datasets_library_names_the_dependency(
     with pytest.raises(builder.MissingDatasetLibraryError) as error:
         builder._require_datasets()
     assert "datasets" in str(error.value)
+
+
+def test_codesearchnet_normalizer_reads_the_parquet_field_shape() -> None:
+    pair = normalize_row(CODESEARCHNET_PARQUET_ROW, "codesearchnet")
+    assert pair is not None
+    assert pair["query"] == "Add one to the value."
+    assert "return value + 1" in pair["positive"]
+    assert pair["source_id"].startswith("codesearchnet:")
+    assert pair["group_id"] == "codesearchnet:owner/project"
+
+
+def test_codesearchnet_parquet_rows_of_one_file_keep_their_own_identity() -> None:
+    first = normalize_row(CODESEARCHNET_PARQUET_ROW, "codesearchnet")
+    second = normalize_row(dict(CODESEARCHNET_PARQUET_ROW, func_name="other"), "codesearchnet")
+    assert first is not None
+    assert second is not None
+    assert first["source_id"] != second["source_id"]
+
+
+def test_a_parquet_file_and_a_parquet_directory_are_parsed_as_parquet(tmp_path: Path) -> None:
+    builder = load_builder()
+    shard = tmp_path / "shard.parquet"
+    shard.write_bytes(b"")
+    directory = tmp_path / "shards"
+    directory.mkdir()
+    spec = builder._parse_spec(f"csn={shard}")
+    assert spec.kind == "parquet"
+    assert builder._parse_spec(f"csn={directory}").kind == "parquet"
+    assert builder._parse_spec(f"csn={tmp_path / 'rows.jsonl'}").kind == "jsonl"
+
+
+def test_parquet_spec_without_the_pyarrow_library_names_the_dependency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    builder = load_builder()
+
+    def missing(name: str, *args: Any, **kwargs: Any) -> Any:
+        raise ModuleNotFoundError(f"No module named {name!r}")
+
+    monkeypatch.setattr(builder.importlib, "import_module", missing)
+    with pytest.raises(builder.MissingPyarrowLibraryError) as error:
+        builder._require_pyarrow()
+    message = str(error.value)
+    assert "pyarrow" in message
+    assert "uv pip install pyarrow" in message
+
+
+def test_parquet_spec_without_the_pyarrow_library_fails_the_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    builder = load_builder()
+    shard = tmp_path / "shard.parquet"
+    shard.write_bytes(b"")
+
+    def missing(name: str, *args: Any, **kwargs: Any) -> Any:
+        raise ModuleNotFoundError(f"No module named {name!r}")
+
+    monkeypatch.setattr(builder.importlib, "import_module", missing)
+    code = builder.main(
+        [
+            "--dataset",
+            f"csn={shard}",
+            "--proportion",
+            "csn=1.0",
+            "--output-dir",
+            str(tmp_path / "mix"),
+            "--dry-run",
+        ]
+    )
+    assert code == 2
+    assert "pyarrow" in capsys.readouterr().err
+
+
+def test_parquet_rows_stream_through_the_normalizer(tmp_path: Path) -> None:
+    require_pyarrow()
+    builder = load_builder()
+    shard = write_parquet(tmp_path / "shard.parquet", build_codesearchnet_parquet_rows(12))
+    spec = builder._parse_spec(f"csn={shard}")
+    report = builder.build_mix([spec], {"csn": 1.0}, tmp_path / "mix", (0.8, 0.1, 0.1), 7)
+    entry = report["datasets"][0]
+    assert entry["input_files"] == 1
+    assert entry["input_rows"] == 12
+    assert entry["kept_rows"] == 12
+    assert entry["rejected_rows"] == 0
+    pairs = json_lines(tmp_path / "mix" / "mix.jsonl")
+    assert len(pairs) == 12
+    assert all(pair["query"].startswith("Return the value raised by") for pair in pairs)
+    assert all("return value +" in pair["positive"] for pair in pairs)
+
+
+def test_parquet_directory_reads_every_file_in_sorted_order(tmp_path: Path) -> None:
+    require_pyarrow()
+    builder = load_builder()
+    directory = tmp_path / "shards"
+    directory.mkdir()
+    write_parquet(directory / "b.parquet", build_codesearchnet_parquet_rows(2, repository="b"))
+    write_parquet(directory / "a.parquet", build_codesearchnet_parquet_rows(2, repository="a"))
+    spec = builder._parse_spec(f"csn={directory}")
+    rows = list(builder._iter_rows(spec))
+    assert [row["repository_name"] for row in rows] == ["a-0", "a-1", "b-0", "b-1"]
+    report = builder.build_mix([spec], {"csn": 1.0}, tmp_path / "mix", (0.8, 0.1, 0.1), 7)
+    assert report["datasets"][0]["input_files"] == 2
+    assert report["datasets"][0]["input_rows"] == 4
+
+
+def test_parquet_limit_applies_across_the_whole_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    require_pyarrow()
+    builder = load_builder()
+    directory = tmp_path / "shards"
+    directory.mkdir()
+    for name in ("a", "b", "c"):
+        write_parquet(directory / f"{name}.parquet", build_codesearchnet_parquet_rows(4))
+    code = builder.main(
+        [
+            "--dataset",
+            f"csn={directory}",
+            "--proportion",
+            "csn=1.0",
+            "--output-dir",
+            str(tmp_path / "mix"),
+            "--limit",
+            "csn=5",
+            "--dry-run",
+        ]
+    )
+    assert code == 0
+    report = json.loads(capsys.readouterr().out)
+    entry = report["datasets"][0]
+    assert entry["input_files"] == 3
+    assert entry["input_rows"] == 5
+    assert entry["kept_rows"] == 5
+
+
+def test_parquet_reader_does_not_materialize_a_whole_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    require_pyarrow()
+    import pyarrow.parquet as pq
+
+    builder = load_builder()
+    shard = write_parquet(tmp_path / "shard.parquet", build_codesearchnet_parquet_rows(6))
+    calls: list[str] = []
+
+    class GuardedParquetFile:
+        """A parquet file that refuses to be read as one table."""
+
+        def __init__(self, source: Any) -> None:
+            self._inner = pq.ParquetFile(source)
+            calls.append("open")
+
+        def iter_batches(self, *args: Any, **kwargs: Any) -> Any:
+            calls.append("iter_batches")
+            return self._inner.iter_batches(*args, **kwargs)
+
+        def read_table(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("the parquet reader must not materialize the whole file")
+
+        def to_table(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("the parquet reader must not materialize the whole file")
+
+        def close(self) -> None:
+            self._inner.close()
+
+    shim = SimpleNamespace(ParquetFile=GuardedParquetFile)
+    monkeypatch.setattr(builder, "_require_pyarrow", lambda: shim)
+    rows = list(builder._iter_rows(builder._parse_spec(f"csn={shard}")))
+    assert len(rows) == 6
+    assert "iter_batches" in calls
 
 
 def json_lines(path: Path) -> list[dict[str, Any]]:

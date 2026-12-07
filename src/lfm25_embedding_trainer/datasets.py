@@ -528,9 +528,27 @@ def normalize_hotpotqa(row: Mapping[str, Any], source: str) -> Pair | None:
     )
 
 
+def _codesearchnet_docstring(row: Mapping[str, Any]) -> str:
+    """Return the docstring text of one CodeSearchNet row.
+
+    The corpus ships the same field under two names: the JSONL dumps carry
+    ``docstring`` and ``docstring_tokens``, the parquet shards carry
+    ``func_documentation_string`` and ``func_documentation_tokens``.
+    """
+    for field in ("docstring", "func_documentation_string"):
+        text = _joined_text(row.get(field))
+        if text:
+            return text
+    for field in ("docstring_tokens", "func_documentation_tokens"):
+        text = _joined_text(row.get(field))
+        if text:
+            return text
+    return ""
+
+
 def _codesearchnet_query(row: Mapping[str, Any]) -> str:
     """Return the docstring summary of one CodeSearchNet row."""
-    docstring = _joined_text(row.get("docstring")) or _joined_text(row.get("docstring_tokens"))
+    docstring = _codesearchnet_docstring(row)
     if not docstring:
         return ""
     for marker in _DOCSTRING_SECTIONS:
@@ -545,6 +563,14 @@ def normalize_codesearchnet(row: Mapping[str, Any], source: str) -> Pair | None:
 
     The query is the docstring of the function and the positive document is the
     function body. The repository groups the functions of one project together.
+
+    The parquet shards and the JSONL dumps name the same fields differently, so
+    both shapes are read: ``repository_name`` and ``func_path_in_repository``
+    beside ``repository`` and ``path``, and the documentation string beside the
+    docstring. The function name and the body join the document identity of a
+    shard row, because a shard carries no ``sha1``: one file holds several
+    functions, and a getter and a setter of one name hold different bodies, so
+    an identity of the file alone would give one identity two documents.
     """
     query = _codesearchnet_query(row)
     positive = _first_text(
@@ -552,9 +578,12 @@ def normalize_codesearchnet(row: Mapping[str, Any], source: str) -> Pair | None:
     )
     if not query or not positive:
         return None
-    repository = _identifier(row.get("repository"))
-    path = _text(row.get("path"))
-    identifier = _identifier(row.get("sha1")) or _stable_hash("codesearchnet", repository, path)
+    repository = _identifier(row.get("repository")) or _identifier(row.get("repository_name"))
+    path = _text(row.get("path")) or _text(row.get("func_path_in_repository"))
+    function = _text(row.get("func_name"))
+    identifier = _identifier(row.get("sha1")) or _stable_hash(
+        "codesearchnet", repository, path, function, positive
+    )
     return make_pair(
         query,
         positive,
@@ -637,6 +666,7 @@ _NORMALIZER_HINTS: tuple[tuple[str, str], ...] = (
     ("nq_open", "natural-questions"),
     ("hotpot", "hotpotqa"),
     ("code_search_net", "codesearchnet"),
+    ("code-search-net", "codesearchnet"),
     ("codesearchnet", "codesearchnet"),
 )
 

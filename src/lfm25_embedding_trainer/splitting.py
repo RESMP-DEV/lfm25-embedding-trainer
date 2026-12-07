@@ -258,10 +258,15 @@ def _split_for_component(
     the same as a component with one row. The seed shifts the hash value
     instead of the key, which keeps the key of the default seed stable.
     """
-    # hashlib.sha256 on this machine produces biased first bytes for these
-    # long JSON keys (measured mean 0.60 with 2 of 8668 below 0.1, while
-    # blake2b and sha512 on the same keys are uniform), so the bucket hash
-    # is blake2b. The component id is still a stable digest of the key.
+    # The bucket hash is blake2b because the corpus slices this splitter runs
+    # on were themselves cut by a sha256 bucket rule. Re-hashing a slice with
+    # the digest that selected it is circular and leaves nothing to
+    # distribute: measured on build/prime-sweep, sha256 component-key buckets
+    # are 99.9% train band, 99.9% dev band and 99.5% test band across the three
+    # slices, so a sha256 re-split of the train slice returned 23897/57/46.
+    # The digest itself is sound: pure-Python SHA-256 matches hashlib byte for
+    # byte on all 8668 keys, and blake2b and sha512 are uniform on the same
+    # keys. The component id stays a stable digest of the key.
     digest = hashlib.blake2b(_split_key(nodes)).digest()
     value = (int.from_bytes(digest[:8], "big") + seed * _SEED_STRIDE) % _UINT64
     bucket = value / _UINT64

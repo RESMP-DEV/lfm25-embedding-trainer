@@ -179,7 +179,7 @@ def build_split(
         "split_rule": {
             "version": SPLIT_RULE_VERSION,
             "algorithm": (
-                "sha256-bucketed union-find over query, document-group and document identity nodes"
+                "blake2b-bucketed union-find over query, document-group and document identity nodes"
             ),
             "identity": {
                 "query": "(source, query_id or query text)",
@@ -192,7 +192,8 @@ def build_split(
                 "a document identity appears in exactly one partition",
             ],
             "bucket": (
-                "int.from_bytes(sha256(json([seed, sorted(component_nodes)]))[:8], 'big') / 2**64"
+                "value = (int.from_bytes(blake2b(json(sorted(component_nodes)))[:8], 'big') "
+                "+ seed * 0x9E3779B97F4A7C15) % 2**64; bucket = value / 2**64"
             ),
             "assignment": (
                 "bucket < test_ratio selects test, bucket < test_ratio + dev_ratio selects "

@@ -9,13 +9,19 @@ The script takes one or more dataset specs and a proportion per dataset:
         --proportion fable=0.6 --proportion msmarco=0.4 \
         --output-dir build/mix --fractions 0.8 0.1 0.1 --seed 7
 
-A spec is either ``name=path.jsonl`` for a local file or
+A spec is either ``name=path.jsonl`` for a local file,
+``name=path.parquet`` or ``name=directory`` for a local parquet corpus, or
 ``name=hf:org/dataset[:split][:limit]`` for a Hugging Face dataset. Every row of
 every spec is normalized into the trainer pair schema, the normalized rows of
 one dataset are written as an intermediate pairs file, the rows are then
 sampled to the stated proportions, and the sample is split into train, dev and
 test with the repository splitter, which keeps every document identity, every
 document group and every query identity inside one partition.
+
+A parquet spec is read with pyarrow, which is not a dependency of this
+repository. The rows are streamed one batch at a time, so a shard is never held
+in memory as a whole. A directory spec reads every parquet file under it in
+sorted order, and the mix report records how many files were read.
 
 The mix report records the per-source input rows, kept rows and final counts,
 the proportions, the split fractions and the seed, so a later audit can tell
@@ -37,6 +43,7 @@ import math
 import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -77,6 +84,7 @@ except ModuleNotFoundError:  # pragma: no cover - source checkout without an ins
 MIX_REPORT_NAME = "mix-report.json"
 MIX_PAIRS_NAME = "mix.jsonl"
 INTERMEDIATE_DIRECTORY = "intermediate"
+PARQUET_BATCH_ROWS = 1024
 
 
 class MixError(RuntimeError):
@@ -85,6 +93,10 @@ class MixError(RuntimeError):
 
 class MissingDatasetLibraryError(MixError):
     """Raised when a Hugging Face dataset is requested without the datasets library."""
+
+
+class MissingPyarrowLibraryError(MixError):
+    """Raised when a parquet dataset is requested without the pyarrow library."""
 
 
 @dataclass(frozen=True)
@@ -116,6 +128,7 @@ class SourceStats:
 
     spec: DatasetSpec
     normalizer: str
+    input_files: int = 0
     input_rows: int = 0
     kept_rows: int = 0
     rejected_rows: int = 0
@@ -131,6 +144,7 @@ class SourceStats:
         return {
             "spec": self.spec.to_dict(),
             "normalizer": self.normalizer,
+            "input_files": self.input_files,
             "input_rows": self.input_rows,
             "kept_rows": self.kept_rows,
             "rejected_rows": self.rejected_rows,
@@ -155,7 +169,21 @@ def _parse_spec(text: str) -> DatasetSpec:
         raise MixError(f"dataset spec {text!r} needs both a name and a location")
     if location.startswith("hf:"):
         return _parse_hf_spec(name, location[3:])
+    if _is_parquet_location(location):
+        return DatasetSpec(name=name, kind="parquet", location=location)
     return DatasetSpec(name=name, kind="jsonl", location=location)
+
+
+def _is_parquet_location(location: str) -> bool:
+    """Return True when a local location names parquet data.
+
+    A location is parquet when it names a parquet file by its suffix or when it
+    names a directory, because a directory is read as the parquet shards under
+    it.
+    """
+    if location.lower().endswith(".parquet"):
+        return True
+    return Path(location).is_dir()
 
 
 def _parse_hf_spec(name: str, remainder: str) -> DatasetSpec:
@@ -272,6 +300,56 @@ def _iter_jsonl_rows(path: Path, limit: int | None) -> Iterator[dict[str, Any]]:
             return
 
 
+def _require_pyarrow() -> Any:
+    """Import the pyarrow parquet module, naming it when it is missing."""
+    try:
+        return importlib.import_module("pyarrow.parquet")
+    except ModuleNotFoundError as exc:
+        if exc.name is not None and not exc.name.startswith("pyarrow"):
+            raise
+        raise MissingPyarrowLibraryError(
+            "the 'pyarrow' package is required to read a parquet dataset spec; "
+            "install it with 'uv pip install pyarrow', it is deliberately not a "
+            "dependency of this repository"
+        ) from exc
+
+
+def _parquet_files(location: str) -> list[Path]:
+    """Return the parquet files of one location, sorted by path.
+
+    A file location is the one file, a directory location is every parquet file
+    under it, sorted so that a directory always reads in the same order.
+    """
+    path = Path(location)
+    if path.is_file():
+        return [path]
+    if path.is_dir():
+        files = sorted(candidate for candidate in path.rglob("*.parquet") if candidate.is_file())
+        if not files:
+            raise MixError(f"no parquet files found under {path}")
+        return files
+    raise MixError(f"dataset file not found: {path}")
+
+
+def _iter_parquet_rows(files: Sequence[Path], limit: int | None) -> Iterator[dict[str, Any]]:
+    """Stream the rows of parquet files, one batch at a time.
+
+    The rows are read in batches, so a shard is never held in memory as a
+    whole, and the limit counts the rows of every file of the location, not the
+    rows of one file.
+    """
+    parquet = _require_pyarrow()
+    count = 0
+    for path in files:
+        with closing(parquet.ParquetFile(path)) as handle:
+            for batch in handle.iter_batches(batch_size=PARQUET_BATCH_ROWS):
+                for row in batch.to_pylist():
+                    yield row
+                    count += 1
+                    if limit is not None and count >= limit:
+                        return
+
+
 def _require_datasets() -> Any:
     """Import the datasets library, naming it when it is missing."""
     try:
@@ -303,10 +381,18 @@ def _iter_hf_rows(repo_id: str, split: str | None, limit: int | None) -> Iterato
                 return
 
 
-def _iter_rows(spec: DatasetSpec) -> Iterator[dict[str, Any]]:
-    """Stream the rows of one dataset spec."""
+def _iter_rows(spec: DatasetSpec, files: Sequence[Path] | None = None) -> Iterator[dict[str, Any]]:
+    """Stream the rows of one dataset spec.
+
+    The files of a parquet spec are resolved by the caller, so the mix report
+    can record how many of them were read without walking the location twice.
+    """
     if spec.kind == "hf":
         yield from _iter_hf_rows(spec.location, spec.split, spec.limit)
+        return
+    if spec.kind == "parquet":
+        parquet_files = list(files) if files is not None else _parquet_files(spec.location)
+        yield from _iter_parquet_rows(parquet_files, spec.limit)
         return
     yield from _iter_jsonl_rows(Path(spec.location), spec.limit)
 
@@ -428,7 +514,14 @@ def _normalize_source(
     stats = SourceStats(spec=spec, normalizer=normalizer_name)
     path = output_directory / INTERMEDIATE_DIRECTORY / f"{spec.name}.jsonl"
     stats.intermediate_path = path
-    rows = _iter_rows(spec)
+    files = _parquet_files(spec.location) if spec.kind == "parquet" else None
+    if files is not None:
+        stats.input_files = len(files)
+    elif spec.kind == "hf":
+        stats.input_files = 0
+    else:
+        stats.input_files = 1
+    rows = _iter_rows(spec, files)
     pairs = (normalize_row(row, spec.name, normalizer=normalizer) for row in rows)
     if dry_run:
         kept: list[dict[str, Any]] = []
@@ -668,6 +761,8 @@ def build_mix(
             "The source name of a row is the operator's mix label, not a license judgement.",
             "The rows of a Hugging Face dataset are read with the datasets library, which "
             "is not a dependency of this repository.",
+            "The rows of a parquet dataset are read with pyarrow, which is not a dependency "
+            "of this repository.",
         ],
     }
     if not dry_run:
@@ -688,7 +783,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         required=True,
         metavar="NAME=SPEC",
-        help="dataset spec, repeatable: name=path.jsonl or name=hf:org/dataset[:split][:limit]",
+        help=(
+            "dataset spec, repeatable: name=path.jsonl, name=path.parquet, name=directory "
+            "or name=hf:org/dataset[:split][:limit]"
+        ),
     )
     parser.add_argument(
         "--proportion",

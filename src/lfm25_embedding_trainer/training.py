@@ -225,9 +225,15 @@ def _positive_mask(
     """Build known edge labels; shared nodes do not imply transitive relevance."""
     import torch
 
-    if len(query_keys) != len(document_keys):
-        raise ValueError("query and document key counts must match")
+    # The matrix is rectangular once mined negatives are appended as extra
+    # document columns, so the two key lists are not required to be the same
+    # length. Only the fallback that infers relevance from position needs the
+    # square shape, and that fallback is used only when no relevance is given.
     if relevance_by_query is None:
+        if len(query_keys) != len(document_keys):
+            raise ValueError(
+                "query and document key counts must match when relevance is inferred from position"
+            )
         relevance_by_query = {}
         for query_key, document_key in zip(query_keys, document_keys, strict=True):
             relevance_by_query.setdefault(query_key, set()).add(document_key)

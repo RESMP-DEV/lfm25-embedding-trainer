@@ -1,5 +1,6 @@
 import hashlib
 import json
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -292,3 +293,27 @@ def test_split_caches_one_split_key_per_component(
         contents = (output / f"{expected_split(component)}.jsonl").read_text()
         for index in range(rows_per_component):
             assert f'"{component * rows_per_component + index}"' in contents
+
+
+def test_split_bucket_distribution_covers_the_unit_interval() -> None:
+    """The bucket reduction must spread components over the whole unit interval.
+
+    A collapsed distribution is silent: the counts still sum to the row count
+    and every document stays disjoint, so only a distribution assertion catches
+    it. The corpus slices this splitter runs on were cut by a sha256 bucket
+    rule, and re-hashing a slice with that digest left 99.9% of components in
+    the train band, which turned held-out evaluation into a four-query check.
+    """
+    partitions = [
+        splitting._split_for_component(
+            [("query", f"query {index}")], dev_ratio=0.1, test_ratio=0.1
+        )[0]
+        for index in range(2000)
+    ]
+
+    counts = Counter(partitions)
+
+    # 2000 distinct components at a 10% target: a starved partition is the
+    # collapse signature, not a sampling fluctuation.
+    assert counts["dev"] > 100, counts
+    assert counts["test"] > 100, counts
