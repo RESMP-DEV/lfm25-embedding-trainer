@@ -1,3 +1,17 @@
+"""Dataset preparation and validation for the trainer's pair schema.
+
+A training pair is a JSON object with the required fields ``query``, ``positive``,
+``source`` and ``source_id``. The optional ``group_id`` keeps sibling documents inside
+one split, the optional ``query_id`` names the query behind a row, and the optional
+``negatives`` list carries mined hard negatives.
+
+Every negative is a document reference with the same shape as the positive document:
+``source`` names the corpus namespace, ``source_id`` identifies the document inside that
+namespace, and ``text`` holds the document body. Files written before hard-negative
+mining stay valid, because a row without ``negatives`` validates and trains exactly as
+before, and the contrastive loss keeps using the in-batch columns as its negatives.
+"""
+
 from __future__ import annotations
 
 import json
@@ -6,9 +20,11 @@ import tempfile
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 REQUIRED_PAIR_FIELDS = ("query", "positive", "source", "source_id")
+OPTIONAL_PAIR_FIELDS = ("query_id", "group_id", "negatives")
+NEGATIVE_REFERENCE_FIELDS = ("source", "source_id", "text")
 
 
 def _stable_id(value: object, *, label: str) -> str:
@@ -19,6 +35,76 @@ def _stable_id(value: object, *, label: str) -> str:
     if not normalized.strip():
         raise ValueError(f"{label} is empty")
     return normalized
+
+
+def _normalized_text(text: str) -> str:
+    """Collapse whitespace and case so equal documents compare equal."""
+    return " ".join(text.split()).casefold()
+
+
+def make_document_reference(source: object, source_id: object, text: object) -> dict[str, str]:
+    """Build a document reference in the shape shared by positives and mined negatives."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("document reference text is empty")
+    return {
+        "source": _stable_id(source, label="document reference source"),
+        "source_id": _stable_id(source_id, label="document reference source_id"),
+        "text": text,
+    }
+
+
+def validate_negatives(row: dict[str, Any], *, line_number: int) -> list[dict[str, str]]:
+    """Validate the optional negatives of a pair row and return the normalized references.
+
+    A row without a negatives field returns an empty list, so datasets written before
+    hard-negative mining keep validating. A negative may not repeat the row's own
+    positive document, neither by identity nor by text, because that would put a
+    positive into the denominator of the contrastive objective.
+    """
+    if "negatives" not in row or row["negatives"] is None:
+        return []
+    raw_negatives = row["negatives"]
+    if not isinstance(raw_negatives, list):
+        raise ValueError(f"pair row {line_number} field 'negatives' must be a list")
+    positive_identity: tuple[str, str] | None = None
+    if "source" in row and "source_id" in row:
+        positive_identity = (str(row["source"]), str(row["source_id"]))
+    positive_text = row.get("positive")
+    seen: set[tuple[str, str]] = set()
+    references: list[dict[str, str]] = []
+    for index, raw_negative in enumerate(raw_negatives, 1):
+        if not isinstance(raw_negative, dict):
+            raise ValueError(f"pair row {line_number} negative {index} must be an object")
+        negative = cast("dict[str, Any]", raw_negative)
+        missing = [field for field in NEGATIVE_REFERENCE_FIELDS if field not in negative]
+        if missing:
+            raise ValueError(
+                f"pair row {line_number} negative {index} is missing fields: {', '.join(missing)}"
+            )
+        try:
+            reference = make_document_reference(
+                negative["source"],
+                negative["source_id"],
+                negative["text"],
+            )
+        except ValueError as exc:
+            raise ValueError(f"pair row {line_number} negative {index}: {exc}") from exc
+        identity = (reference["source"], reference["source_id"])
+        if identity == positive_identity:
+            raise ValueError(
+                f"pair row {line_number} negative {index} repeats the positive document"
+            )
+        if identity in seen:
+            raise ValueError(f"pair row {line_number} negative {index} repeats an earlier negative")
+        if isinstance(positive_text, str) and _normalized_text(
+            reference["text"]
+        ) == _normalized_text(positive_text):
+            raise ValueError(
+                f"pair row {line_number} negative {index} repeats the positive document text"
+            )
+        seen.add(identity)
+        references.append(reference)
+    return references
 
 
 def _query_identifier(row: dict[str, Any]) -> str:
@@ -228,6 +314,7 @@ def validate_pairs(path: Path) -> dict[str, Any]:
                 raise ValueError(f"pair row {line_number} has an empty {field}")
         source = str(row["source"])
         source_id = str(row["source_id"])
+        validate_negatives(row, line_number=line_number)
         group_id = str(row.get("group_id") or source_id)
         sources[source] += 1
         document_keys.add((source, source_id))
