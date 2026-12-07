@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import itertools
 import json
 import os
 import sys
@@ -66,15 +67,20 @@ def row_key(row: dict[str, Any]) -> tuple[str, str]:
     return (str(row.get("source", "")), str(row.get("source_id", "")))
 
 
-def build_corpus(rows: Iterable[dict[str, Any]]) -> tuple[list[str], list[tuple[str, str]]]:
-    """Build the unique corpus from row positives, first positive wins per key.
+def scan_corpus(
+    rows: Iterable[dict[str, Any]],
+) -> tuple[int, list[str], list[tuple[str, str]]]:
+    """Count the rows and build the unique corpus, first positive wins per key.
 
-    Returns the document texts and the matching ``(source, source_id)`` keys.
+    Returns the row count, the document texts and the matching
+    ``(source, source_id)`` keys.
     """
     texts: list[str] = []
     keys: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
+    row_count = 0
     for row in rows:
+        row_count += 1
         text = row.get("positive")
         if not isinstance(text, str) or not text:
             continue
@@ -84,6 +90,15 @@ def build_corpus(rows: Iterable[dict[str, Any]]) -> tuple[list[str], list[tuple[
         seen.add(key)
         texts.append(text)
         keys.append(key)
+    return row_count, texts, keys
+
+
+def build_corpus(rows: Iterable[dict[str, Any]]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Build the unique corpus from row positives, first positive wins per key.
+
+    Returns the document texts and the matching ``(source, source_id)`` keys.
+    """
+    _, texts, keys = scan_corpus(rows)
     return texts, keys
 
 
@@ -124,12 +139,15 @@ def _backend_of(sample: Any) -> str:
 
 
 def _normalize_matrix(matrix: Any, backend: str, np: Any) -> Any:
-    """L2-normalize the rows of an embedding matrix."""
+    """L2-normalize the rows of an embedding matrix in place."""
     if backend == "torch":
-        return matrix / matrix.norm(dim=1, keepdim=True).clamp_min(1e-12)
+        norms = matrix.norm(dim=1, keepdim=True).clamp_min(1e-12)
+        matrix.div_(norms)
+        return matrix
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
     norms = np.where(norms == 0.0, 1.0, norms)
-    return matrix / norms
+    matrix /= norms
+    return matrix
 
 
 def embed_texts(
@@ -140,23 +158,33 @@ def embed_texts(
     batch_size: int,
     np: Any,
 ) -> tuple[Any, str]:
-    """Embed texts in batches, returning the normalized matrix and its backend."""
+    """Embed texts in batches, returning the normalized matrix and its backend.
+
+    The batches are copied into one preallocated matrix so a corpus of a few
+    hundred thousand documents does not need a second full-size copy.
+    """
     if not texts:
         return np.zeros((0, 0), dtype=np.float32), "numpy"
 
-    chunks: list[Any] = []
+    matrix: Any = None
     backend = "numpy"
     for start in range(0, len(texts), batch_size):
         vectors = encoder.encode(list(texts[start : start + batch_size]), prompt_name=prompt_name)
         backend = _backend_of(vectors)
-        chunks.append(vectors)
+        if backend == "torch":
+            vectors = vectors.detach()
+        if matrix is None:
+            first = vectors if backend == "torch" else np.asarray(vectors, dtype=np.float32)
+            shape = (len(texts), int(first.shape[1]))
+            matrix = (
+                first.new_empty(shape) if backend == "torch" else np.empty(shape, dtype=np.float32)
+            )
+            matrix[: first.shape[0]] = first
+        else:
+            block = vectors if backend == "torch" else np.asarray(vectors, dtype=np.float32)
+            stop = start + int(block.shape[0])
+            matrix[start:stop] = block
 
-    if backend == "torch":
-        import torch
-
-        matrix = torch.cat(chunks, dim=0) if len(chunks) > 1 else chunks[0]
-    else:
-        matrix = np.concatenate([np.asarray(chunk, dtype=np.float32) for chunk in chunks], axis=0)
     return _normalize_matrix(matrix, backend, np), backend
 
 
@@ -169,9 +197,7 @@ def _topk(scores: Any, k: int, np: Any, backend: str) -> tuple[Any, Any]:
         )
     k = max(1, min(k, columns))
     if backend == "torch":
-        import torch
-
-        values, indices = torch.topk(scores, k, dim=1, sorted=True)
+        values, indices = scores.topk(k, dim=1, sorted=True)
         return indices.cpu().numpy(), values.cpu().numpy()
 
     partition = np.argpartition(-scores, kth=k - 1, axis=1)[:, :k]
@@ -218,6 +244,7 @@ def mine_negatives_iter(
     counters.setdefault("negatives", 0)
     counters.setdefault("excluded_identity", 0)
     counters.setdefault("excluded_text", 0)
+    counters.setdefault("shortfall", 0)
 
     if not corpus_texts:
         return
@@ -328,6 +355,8 @@ def _mine_chunk(
                 break
         stats["negatives"] += len(negatives)
         stats["queries"] += 1
+        if len(negatives) < n:
+            stats["shortfall"] += 1
         out_row = dict(row)
         out_row["negatives"] = negatives
         yield out_row
@@ -338,7 +367,8 @@ def _report_progress(stream: Any, processed: int, counters: dict[str, int]) -> N
     print(
         f"queries={processed} negatives={counters['negatives']} "
         f"excluded_identity={counters['excluded_identity']} "
-        f"excluded_text={counters['excluded_text']}",
+        f"excluded_text={counters['excluded_text']} "
+        f"shortfall={counters['shortfall']}",
         file=stream,
     )
 
@@ -365,6 +395,7 @@ def mine_negatives(
         "negatives": 0,
         "excluded_identity": 0,
         "excluded_text": 0,
+        "shortfall": 0,
     }
     output = list(
         mine_negatives_iter(
@@ -472,6 +503,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def iter_limited(
+    paths: Sequence[str | os.PathLike[str]],
+    limit: int,
+) -> Iterator[dict[str, Any]]:
+    """Stream rows from the input partitions, stopping after ``limit`` rows."""
+    for seen, row in enumerate(iter_jsonl(paths)):
+        if limit and limit > 0 and seen >= limit:
+            return
+        yield row
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     import numpy as np
@@ -479,13 +521,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     np.random.seed(args.seed)
 
     try:
-        rows = list(iter_jsonl(args.input))
+        input_rows, corpus_texts, corpus_keys = scan_corpus(iter_limited(args.input, args.limit))
     except (OSError, ValueError) as exc:
         print(f"input error: {exc}", file=sys.stderr)
         return 2
-    if args.limit and args.limit > 0:
-        rows = rows[: args.limit]
-    if not rows:
+    if not input_rows:
         print("no input rows", file=sys.stderr)
         return 1
 
@@ -494,7 +534,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(f"corpus error: {exc}", file=sys.stderr)
         return 2
-    corpus_texts, corpus_keys = build_corpus(rows)
     if corpus_extra:
         corpus_texts, corpus_keys = merge_corpus(corpus_texts, corpus_keys, corpus_extra)
 
@@ -523,6 +562,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.dry_run:
+        preview = list(itertools.islice(iter_limited(args.input, args.limit), 3))
         try:
             doc_matrix, backend = embed_texts(
                 encoder,
@@ -531,7 +571,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 batch_size=args.doc_batch,
                 np=np,
             )
-            preview = rows[:3]
             query_matrix, _ = embed_texts(
                 encoder,
                 [str(row.get("query", "")) for row in preview],
@@ -543,7 +582,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"encoder error: {exc}", file=sys.stderr)
             return 2
         print(f"corpus_size={len(corpus_texts)}")
-        print(f"positives_count={len(rows)}")
+        print(f"positives_count={input_rows}")
         for offset, row in enumerate(preview):
             scores = query_matrix[offset] @ doc_matrix.T
             indices, values = _topk(scores.reshape(1, -1), 5, np, backend)
@@ -559,11 +598,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "negatives": 0,
         "excluded_identity": 0,
         "excluded_text": 0,
+        "shortfall": 0,
     }
     try:
         write_jsonl(
             mine_negatives_iter(
-                rows,
+                iter_limited(args.input, args.limit),
                 encoder,
                 np=np,
                 k=args.k,
@@ -585,7 +625,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"wrote {counters['queries']} rows to {args.output} negatives={counters['negatives']} "
         f"excluded_identity={counters['excluded_identity']} "
-        f"excluded_text={counters['excluded_text']}",
+        f"excluded_text={counters['excluded_text']} shortfall={counters['shortfall']}",
         file=sys.stderr,
     )
     return 0
