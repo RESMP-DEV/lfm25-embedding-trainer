@@ -24,6 +24,8 @@ from .modeling import (
 
 OPTIMIZER_ADAMW = "adamw"
 OPTIMIZER_ADAMW8BIT = "adamw8bit"
+TRAINING_STATE_NAME = "training-state.pt"
+TRAINING_POSITION_NAME = "training-position.json"
 SUPPORTED_OPTIMIZERS: tuple[str, ...] = (OPTIMIZER_ADAMW, OPTIMIZER_ADAMW8BIT)
 
 
@@ -55,6 +57,13 @@ class TrainConfig:
     checkpoint_every_steps: int = 0
     validate_every_steps: int = 0
     optimizer: str = OPTIMIZER_ADAMW
+
+    # Resumable training for runtimes that can be taken away (Colab).
+    # ``resume_from`` is a checkpoint directory holding the encoder and
+    # ``training-state.pt``; ``stop_after_steps`` ends the run that many
+    # optimizer steps after the resume point, at a saved checkpoint.
+    resume_from: str | None = None
+    stop_after_steps: int = 0
 
     def __post_init__(self) -> None:
         if self.optimizer not in SUPPORTED_OPTIMIZERS:
@@ -433,6 +442,81 @@ def _teacher_scorer(config: TrainConfig, device: str) -> Any:
     )
 
 
+def save_training_state(
+    directory: Path,
+    *,
+    step: int,
+    batches_seen: int,
+    optimizer: Any,
+    scheduler: Any,
+    scaler: Any,
+    overflow_count: int,
+    elapsed_seconds: float,
+) -> dict[str, Any]:
+    """Write what a resumed run needs beside the saved encoder.
+
+    Two files, because they differ by orders of magnitude in size.
+    ``training-position.json`` is a few hundred bytes: the step, the batch
+    position and whether optimizer state was saved. ``training-state.pt`` holds
+    the optimizer, scheduler, scaler and RNG state; for full AdamW on a 1.7B
+    model that is about 13.6 GB, for 8-bit AdamW about a quarter of that.
+
+    The optimizer state is omitted when it cannot be serialized, and the
+    position file says so, so a resumed run with fresh moments is visible in
+    its receipt instead of silent.
+    """
+    import torch
+
+    position: dict[str, Any] = {
+        "step": step,
+        "batches_seen": batches_seen,
+        "overflow_count": overflow_count,
+        "elapsed_seconds": elapsed_seconds,
+        "optimizer_state_saved": False,
+    }
+    state: dict[str, Any] = {
+        "scheduler": scheduler.state_dict(),
+        "scaler": scaler.state_dict(),
+        "torch_rng_state": torch.get_rng_state(),
+        "optimizer": None,
+    }
+    if torch.cuda.is_available():
+        state["cuda_rng_state"] = torch.cuda.get_rng_state_all()
+    try:
+        state["optimizer"] = optimizer.state_dict()
+        torch.save(state, directory / TRAINING_STATE_NAME)
+        position["optimizer_state_saved"] = True
+    except Exception as exc:  # noqa: BLE001 - any serialization failure means the same thing
+        state["optimizer"] = None
+        torch.save(state, directory / TRAINING_STATE_NAME)
+        print(
+            json.dumps(
+                {
+                    "event": "optimizer_state_not_serializable",
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                }
+            ),
+            flush=True,
+        )
+    (directory / TRAINING_POSITION_NAME).write_text(json.dumps(position, indent=2) + "\n")
+    return position
+
+
+def load_training_position(directory: Path) -> dict[str, Any]:
+    """Read the small position file of a checkpoint."""
+    return json.loads((directory / TRAINING_POSITION_NAME).read_text())
+
+
+def load_training_state(directory: Path) -> dict[str, Any] | None:
+    """Read the large state file of a checkpoint, or None when it is absent."""
+    state_file = directory / TRAINING_STATE_NAME
+    if not state_file.is_file():
+        return None
+    import torch
+
+    return torch.load(state_file, map_location="cpu", weights_only=False)
+
+
 def build_optimizer(
     config: TrainConfig,
     parameters: Any,
@@ -524,12 +608,26 @@ def train(
     torch.manual_seed(config.seed)
     pairs = _load_pairs(pairs_path)
     relevance_by_query = _relevance_by_query(pairs)
-    loader = DataLoader(
-        cast(Any, pairs),
-        batch_size=config.batch_size,
-        shuffle=True,
-        collate_fn=_collate_pairs,
-    )
+
+    def _epoch_loader(epoch: int) -> Any:
+        # The order of an epoch depends only on (seed, epoch), not on how much
+        # the global generator was consumed before, so a resumed run skips
+        # forward to the batch an uninterrupted run would have seen next.
+        generator = torch.Generator()
+        generator.manual_seed(config.seed * 1000003 + epoch)
+        return DataLoader(
+            cast(Any, pairs),
+            batch_size=config.batch_size,
+            shuffle=True,
+            collate_fn=_collate_pairs,
+            generator=generator,
+        )
+
+    resume_dir = Path(config.resume_from) if config.resume_from else None
+    if resume_dir is not None and not (resume_dir / TRAINING_POSITION_NAME).is_file():
+        raise FileNotFoundError(
+            f"{resume_dir} has no {TRAINING_POSITION_NAME}; it is not a resumable checkpoint"
+        )
     # The packaged base model and every saved checkpoint are bf16, and the
     # encoder loads them in their native dtype, so an fp16 run has to load the
     # weights in fp16: bf16 gradients cannot be unscaled by the fp16
@@ -538,8 +636,9 @@ def train(
     device_type = resolved_device.partition(":")[0]
     load_dtype = resolve_load_dtype(config, device_type, torch)
     encoder = EmbeddingEncoder(
-        config.model_id,
-        config.model_revision,
+        # A resumed run continues from the saved weights, not the base model.
+        str(resume_dir) if resume_dir is not None else config.model_id,
+        "main" if resume_dir is not None else config.model_revision,
         resolved_device,
         load_dtype=load_dtype,
     )
@@ -586,7 +685,9 @@ def train(
         init_scale=config.fp16_initial_scale,
     )
     amp_dtype = torch.float16 if config.precision == "fp16" else torch.bfloat16
-    available_steps = math.ceil(len(loader) / config.gradient_accumulation_steps) * config.epochs
+    batches_per_epoch = math.ceil(len(pairs) / config.batch_size)
+    epochs_steps = math.ceil(batches_per_epoch / config.gradient_accumulation_steps)
+    available_steps = epochs_steps * config.epochs
     update_steps = min(available_steps, config.max_steps or available_steps)
     scheduler = get_linear_schedule_with_warmup(
         optimizer, int(update_steps * config.warmup_ratio), update_steps
@@ -625,12 +726,69 @@ def train(
         )
     accumulated_loss = 0.0
     overflow_count = 0
+    step = 0
+    batches_seen = 0
+    start_step = 0
+    resume_batches_seen = 0
+    optimizer_state_restored = False
+    scheduler_restored = False
+    stopped_early = False
+    if resume_dir is not None:
+        position = load_training_position(resume_dir)
+        start_step = int(position["step"])
+        resume_batches_seen = int(position.get("batches_seen", 0))
+        overflow_count = int(position.get("overflow_count", 0))
+        state = load_training_state(resume_dir)
+        if state is not None:
+            if state.get("optimizer"):
+                optimizer.load_state_dict(state["optimizer"])
+                optimizer_state_restored = True
+            scheduler.load_state_dict(state["scheduler"])
+            scheduler_restored = True
+            scaler.load_state_dict(state["scaler"])
+            if state.get("torch_rng_state") is not None:
+                torch.set_rng_state(state["torch_rng_state"])
+            if state.get("cuda_rng_state") is not None and encoder.device_type == "cuda":
+                torch.cuda.set_rng_state_all(
+                    [
+                        item.to(encoder.device) if hasattr(item, "to") else item
+                        for item in state["cuda_rng_state"]
+                    ]
+                )
+        else:
+            # Weights and position only (the state file was too large to keep):
+            # the learning-rate schedule is fast-forwarded to the same step,
+            # and the optimizer starts with fresh moments, which the receipt
+            # records.
+            for _ in range(start_step):
+                scheduler.step()
+        step = start_step
+        print(
+            json.dumps(
+                {
+                    "event": "resumed",
+                    "from_step": start_step,
+                    "batches_seen": resume_batches_seen,
+                    "optimizer_state_restored": optimizer_state_restored,
+                    "scheduler_restored": scheduler_restored,
+                }
+            ),
+            flush=True,
+        )
     validation_metrics: dict[str, float] = {}
     validation_history: list[dict[str, float]] = []
     checkpoint_dir: Path | None = None
     try:
         for epoch in range(config.epochs):
+            if step >= update_steps:
+                break
+            loader = _epoch_loader(epoch)
             for batch_index, batch in enumerate(loader, 1):
+                if batches_seen < resume_batches_seen:
+                    # An earlier run already trained on this batch; skip it.
+                    batches_seen += 1
+                    continue
+                batches_seen += 1
                 queries = [row[0] for row in batch]
                 positives = [row[1] for row in batch]
                 query_keys = [row[2] for row in batch]
@@ -753,22 +911,39 @@ def train(
                     entry = {"step": float(step), **periodic}
                     validation_history.append(entry)
                     print(json.dumps({"validation_at_step": step, **periodic}), flush=True)
-                if _due(step, config.checkpoint_every_steps, update_steps):
+                stopping = (
+                    config.stop_after_steps > 0 and step - start_step >= config.stop_after_steps
+                )
+                if _due(step, config.checkpoint_every_steps, update_steps) or stopping:
                     checkpoint_dir = output_dir.with_name(output_dir.name + "-checkpoint")
                     encoder.save(checkpoint_dir)
+                    save_training_state(
+                        checkpoint_dir,
+                        step=step,
+                        batches_seen=batches_seen,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        scaler=scaler,
+                        overflow_count=overflow_count,
+                        elapsed_seconds=time.monotonic() - started_clock,
+                    )
                     print(
                         json.dumps(
                             {"checkpoint_step": step, "checkpoint_dir": str(checkpoint_dir)}
                         ),
                         flush=True,
                     )
+                if stopping:
+                    stopped_early = True
+                    break
                 if step >= update_steps:
                     break
-            if step >= update_steps:
+            if stopped_early or step >= update_steps:
                 break
         if step == 0:
             raise RuntimeError("training completed without a successful optimizer step")
-        if validation_pairs_path is not None:
+        # A run stopped for a later chunk validates once, when it is finished.
+        if validation_pairs_path is not None and not stopped_early:
             from .evaluation import evaluate
 
             validation_metrics = {
@@ -801,6 +976,13 @@ def train(
         "optimizer": config.optimizer,
         "fused_optimizer": fused_optimizer,
         "fp16_overflow_count": overflow_count,
+        "resumed_from": str(resume_dir) if resume_dir is not None else None,
+        "resumed_from_step": start_step,
+        "optimizer_state_restored": optimizer_state_restored,
+        "scheduler_restored": scheduler_restored,
+        "stopped_early": stopped_early,
+        "stop_after_steps": config.stop_after_steps,
+        "batches_seen": batches_seen,
         "pooling": encoder.pooling_mode,
         "prompts": {
             "query": encoder.model.prompts["query"],

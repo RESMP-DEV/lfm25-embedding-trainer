@@ -11,8 +11,10 @@ from lfm25_embedding_trainer.run_plan import (
     MINED_FULL_NAME,
     build_plan,
     epoch_steps,
+    fits_deadline,
     is_due,
     mined_cache_complete,
+    next_chunk_steps,
     sample_rows,
     slice_jsonl,
 )
@@ -195,3 +197,18 @@ def test_evaluation_batch_size_is_passed_only_when_it_is_not_the_default() -> No
     assert "--batch-size" not in default.eval_test
     assert larger.eval_test[larger.eval_test.index("--batch-size") + 1] == "64"
     assert larger.baseline_dev[larger.baseline_dev.index("--batch-size") + 1] == "64"
+
+
+def test_next_chunk_steps_clamps_to_what_remains():
+    assert next_chunk_steps(0, 10, 4) == 4
+    assert next_chunk_steps(8, 10, 4) == 2
+    assert next_chunk_steps(10, 10, 4) == 0
+    with pytest.raises(ValueError):
+        next_chunk_steps(0, 10, 0)
+
+
+def test_fits_deadline_keeps_a_push_reserve():
+    # A chunk that cannot be pushed afterwards is lost when the runtime goes.
+    assert fits_deadline(2000.0, 1000.0, reserve_seconds=600.0)
+    assert not fits_deadline(1500.0, 1000.0, reserve_seconds=600.0)
+    assert fits_deadline(1600.0, 1000.0, reserve_seconds=600.0)

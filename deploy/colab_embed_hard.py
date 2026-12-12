@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""Run the hard-negative embedding plan on Colab in resumable chunks.
+
+Replaces: ``deploy/colab_lfm3_train.py``, whose single unbounded run captured
+ten hours of training output instead of streaming it, cloned a private GitHub
+repository with no credential configured, and lost everything when Colab
+reclaimed the runtime.
+
+Two halves, one file:
+  launch  (on the Mac)  pack the pinned commit, open a Colab session, upload
+                        the archive and the HF token, start the run detached
+  run     (on the VM)   prepare, baseline, mine, train in chunks, evaluate,
+                        push
+Every chunk ends at a checkpoint that carries the optimizer and step state
+and is pushed to a private Hub repository, so a reclaimed runtime costs one
+chunk and a new session resumes from the Hub instead of the base model.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+ROOT = pathlib.Path("/content")
+REPO = ROOT / "repo"
+HARD = ROOT / "l4hard"
+DATA = HARD / "data"
+OUT = HARD / "out"
+CONFIG_SOURCE = "configs/lfm3-embed.toml"
+DEFAULT_DATASET_REPO = "RESMP-DEV/lfm3-embed-mix-v3"
+DEFAULT_RETRIEVER_REPO = "RESMP-DEV/LFM3-1.7B-Embed-mixv2-2000steps"
+DEFAULT_HUB_REPO = "RESMP-DEV/LFM3-1.7B-Embed-colab"
+BASE_MODEL = "LiquidAI/LFM3-1.7B-Base"
+SEED = 42
+CHECKPOINT_NAME = "model-checkpoint"
+NOISE = ("FutureWarning", "causal_mask", "Loading weights", "warnings.warn")
+STAGES = ("baseline", "mine", "train", "eval")
+
+
+def sh(command: list[object], log_name: str) -> tuple[int, float]:
+    """Run one command with its output streamed and logged, never captured."""
+    OUT.mkdir(parents=True, exist_ok=True)
+    print("RUN", " ".join(str(part) for part in command)[:240], flush=True)
+    started = time.monotonic()
+    with open(OUT / f"{log_name}.log", "a", encoding="utf-8") as handle:
+        proc = subprocess.Popen(
+            [str(part) for part in command],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            handle.write(line)
+            if not any(noise in line for noise in NOISE):
+                sys.stdout.write(line)
+        sys.stdout.flush()
+        proc.wait()
+    elapsed = time.monotonic() - started
+    print(f"RC {proc.returncode} {round(elapsed, 1)}s {log_name}", flush=True)
+    return proc.returncode, elapsed
+
+
+def hf_token() -> str | None:
+    value = os.environ.get("HF_TOKEN", "").strip()
+    if value:
+        return value
+    for candidate in (ROOT / "embed-hard/hf_token", ROOT / "hf_token"):
+        if candidate.is_file() and candidate.read_text().strip():
+            return candidate.read_text().strip()
+    return None
+
+
+def login() -> None:
+    token = hf_token()
+    if not token:
+        print("[hf] no token: the private dataset, the retriever and the push fail", flush=True)
+        return
+    import huggingface_hub
+
+    huggingface_hub.login(token=token, add_to_git_credential=False)
+    print("[hf] logged in", flush=True)
+
+
+def prepare(dataset_repo: str, rows: int) -> dict:
+    """Extract the archive, install the package, and fetch the model and data."""
+    if not REPO.exists():
+        archive = ROOT / "embed-hard/repo.tar.gz"
+        if not archive.is_file():
+            raise SystemExit(f"missing {archive}; use the launch half of this script")
+        REPO.mkdir()
+        with tarfile.open(archive) as handle:
+            handle.extractall(REPO, filter="data")
+    sys.path.insert(0, str(REPO / "deploy"))
+    import colab_lfm3_train as staging
+
+    staging.REPO_DIR = REPO
+    staging._install_dependencies()
+    login()
+    packaged = staging._prepare_base("embed")
+    data = staging._download_dataset(dataset_repo)
+    from huggingface_hub import snapshot_download
+
+    from lfm25_embedding_trainer import run_plan
+
+    subset = run_plan.sample_rows(
+        data["train.jsonl"], DATA / f"train.subset-{rows}-seed{SEED}.jsonl", rows, SEED
+    )
+    retriever = DATA / "retriever"
+    if not (retriever / "config.json").is_file():
+        snapshot_download(DEFAULT_RETRIEVER_REPO, local_dir=str(retriever))
+    print("[prepare] base", packaged, "subset", subset, flush=True)
+    return {"packaged": packaged, "subset": str(subset)}
+
+
+def write_runtime_config(
+    plan, profile, *, chunk_steps: int, resume_from: str | None, stop_after_steps: int
+) -> pathlib.Path:
+    """Write the TOML one chunk trains with."""
+    import tomllib
+
+    import tomli_w
+
+    with open(REPO / CONFIG_SOURCE, "rb") as handle:
+        config = tomllib.load(handle)
+    config.update(plan.config_overrides)
+    config.update(
+        {
+            "precision": profile.precision,
+            "optimizer": profile.optimizer,
+            "checkpoint_every_steps": chunk_steps,
+            "resume_from": resume_from,
+            "stop_after_steps": stop_after_steps,
+        }
+    )
+    target = HARD / "lfm3-embed.runtime.toml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "wb") as handle:
+        tomli_w.dump(config, handle)
+    return target
+
+
+POSITION_NAME = "training-position.json"
+STATE_NAME = "training-state.pt"
+
+
+def local_position(checkpoint: pathlib.Path) -> dict:
+    """The position file of a local checkpoint, or an empty dict."""
+    position_file = checkpoint / POSITION_NAME
+    if not position_file.is_file():
+        return {}
+    return json.loads(position_file.read_text())
+
+
+def state_uploadable(checkpoint: pathlib.Path, max_state_gib: float) -> bool:
+    """Whether the large state file is small enough to push every chunk.
+
+    Full AdamW on a 1.7B model keeps two fp32 moments, about 13.6 GB, which is
+    too much to upload after every chunk. The position file is always pushed,
+    so such a run resumes from its weights and step with fresh moments.
+    """
+    state_file = checkpoint / STATE_NAME
+    return state_file.is_file() and state_file.stat().st_size <= max_state_gib * 2**30
+
+
+def resume_point(resume_repo: str) -> tuple[int, str | None]:
+    """Where training continues: a local checkpoint, the Hub's, or the start."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    checkpoint = OUT / CHECKPOINT_NAME
+    step = int(local_position(checkpoint).get("step", 0))
+    if step > 0:
+        return step, str(checkpoint)
+    try:
+        progress = json.loads(
+            hf_hub_download(resume_repo, "progress.json", repo_type="model")
+        )
+    except Exception as exc:  # noqa: BLE001 - any failure means no Hub checkpoint
+        print("[resume] no checkpoint on the Hub:", type(exc).__name__, flush=True)
+        return 0, None
+    step = int(progress.get("step", 0))
+    if step <= 0:
+        return 0, None
+    snapshot_download(
+        resume_repo,
+        repo_type="model",
+        allow_patterns=["checkpoint/*"],
+        local_dir=str(OUT),
+    )
+    print(f"[resume] Hub checkpoint at step {step}", flush=True)
+    return step, str(checkpoint)
+
+
+def push_checkpoint(resume_repo: str, step: int, max_state_gib: float) -> bool:
+    """Push the checkpoint and its step so a new runtime can continue.
+
+    Returns whether the optimizer state went with it.
+    """
+    from huggingface_hub import HfApi
+
+    checkpoint = OUT / CHECKPOINT_NAME
+    with_state = state_uploadable(checkpoint, max_state_gib)
+    api = HfApi()
+    api.create_repo(resume_repo, private=True, exist_ok=True)
+    api.upload_folder(
+        repo_id=resume_repo,
+        repo_type="model",
+        folder_path=str(checkpoint),
+        path_in_repo="checkpoint",
+        commit_message=f"checkpoint at step {step}",
+        ignore_patterns=None if with_state else [STATE_NAME],
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        progress = pathlib.Path(tmp) / "progress.json"
+        progress.write_text(json.dumps({"step": step, "pushed_at": time.time()}) + "\n")
+        api.upload_file(
+            repo_id=resume_repo,
+            repo_type="model",
+            path_or_fileobj=str(progress),
+            path_in_repo="progress.json",
+            commit_message=f"progress at step {step}",
+        )
+    print(
+        f"[push] checkpoint at step {step} -> {resume_repo} "
+        f"(optimizer state {'included' if with_state else 'left on the VM: too large'})",
+        flush=True,
+    )
+    return with_state
+
+
+def parse_stages(text: str) -> list[str]:
+    stages = [part.strip() for part in text.split(",") if part.strip()]
+    unknown = [stage for stage in stages if stage not in STAGES]
+    if unknown or not stages:
+        raise SystemExit(f"stages must come from {STAGES}, got {text!r}")
+    return stages
+
+
+def run(args: argparse.Namespace) -> int:
+    """The VM side: prepare, baseline, mine, chunked train, evaluate, push."""
+    import torch
+
+    from lfm25_embedding_trainer import run_plan
+    from lfm25_embedding_trainer.gpu_profiles import profile_for
+
+    stages = parse_stages(args.stages)
+    gpu_name = torch.cuda.get_device_name(0)
+    if args.profile == "auto":
+        profile = profile_for(gpu_name)
+    else:
+        from lfm25_embedding_trainer.gpu_profiles import PROFILES
+
+        profile = PROFILES[args.profile]
+        native = torch.cuda.is_bf16_supported(including_emulation=False)
+        if profile.native_bfloat16 and not native:
+            raise SystemExit(
+                f"{gpu_name} has no native bfloat16; {profile.key} needs it"
+            )
+    print("GPU", gpu_name, "PROFILE", json.dumps(profile.as_dict()), flush=True)
+    staged = prepare(args.dataset_repo, args.rows)
+    plan = run_plan.build_plan(
+        args.rows,
+        profile.batch_size,
+        profile.gradient_accumulation_steps,
+        packaged_model=staged["packaged"],
+        eval_rows=args.eval_rows,
+        mine_limit=args.mine_limit,
+        max_steps_override=args.train_steps,
+        checkpoint_every_steps=args.chunk_steps,
+        out_dir=OUT,
+        data_dir=DATA,
+        train_path=staged["subset"],
+        retriever_repo=DEFAULT_RETRIEVER_REPO,
+        eval_batch_size=profile.eval_batch_size,
+    )
+    print("PLAN", json.dumps(plan.as_dict())[:1600], flush=True)
+    deadline = time.monotonic() + args.max_minutes * 60
+    record: dict = {"profile": profile.as_dict(), "plan": plan.as_dict(), "stages": {}}
+
+    if "baseline" in stages and not (OUT / "baseline-test.json").is_file():
+        for name in ("baseline_dev", "baseline_test"):
+            code, _ = sh(list(getattr(plan, name)), name)
+            record["stages"][name] = code
+            if code:
+                return 1
+
+    if "mine" in stages and not run_plan.mined_cache_complete(plan.mined_path, args.rows):
+        code, _ = sh(list(plan.mine), "mine")
+        record["stages"]["mine"] = code
+        if code:
+            return 1
+
+    step = 0
+    if "train" in stages:
+        step, resume_from = resume_point(args.resume_repo)
+        if args.eval_rows:
+            # A finished run validates once at the end: on the Colab slice,
+            # not the full dev split.
+            run_plan.slice_jsonl(
+                DATA / "dev.jsonl", OUT / "validation-pairs.jsonl", args.eval_rows
+            )
+        print(f"[train] resuming from step {step} of {plan.expected_steps}", flush=True)
+        seconds_per_step = None
+        while step < plan.expected_steps:
+            remaining = deadline - time.monotonic()
+            estimate = (
+                seconds_per_step * args.chunk_steps * 1.25 if seconds_per_step else 0.0
+            )
+            if seconds_per_step and not run_plan.fits_deadline(remaining, estimate):
+                print(f"[train] out of time at step {step}; relaunch to continue", flush=True)
+                break
+            stop_after = run_plan.next_chunk_steps(step, plan.expected_steps, args.chunk_steps)
+            config = write_runtime_config(
+                plan,
+                profile,
+                chunk_steps=args.chunk_steps,
+                resume_from=resume_from,
+                stop_after_steps=stop_after,
+            )
+            argv = [
+                sys.executable, "-m", "lfm25_embedding_trainer.cli", *plan.train[1:],
+            ]
+            argv[argv.index("--config") + 1] = str(config)
+            if args.eval_rows and "--validation-pairs" in argv:
+                position = argv.index("--validation-pairs") + 1
+                argv[position] = str(OUT / "validation-pairs.jsonl")
+            code, elapsed = sh(argv, f"train-{step}-{step + stop_after}")
+            if code:
+                return 1
+            step = int(local_position(OUT / CHECKPOINT_NAME).get("step", 0))
+            seconds_per_step = elapsed / max(1, stop_after)
+            push_checkpoint(args.resume_repo, step, args.max_state_gib)
+            resume_from = str(OUT / CHECKPOINT_NAME)
+        record["stages"]["train_step"] = step
+        print(f"[train] at step {step}/{plan.expected_steps}", flush=True)
+
+    if "eval" in stages and step >= plan.expected_steps:
+        from huggingface_hub import HfApi
+
+        model_dir = OUT / "model"
+        for split in ("dev", "test"):
+            pairs = DATA / f"{split}.jsonl"
+            if args.eval_rows:
+                slice_file = OUT / f"{split}-pairs.jsonl"
+                pairs = run_plan.slice_jsonl(pairs, slice_file, args.eval_rows)
+            code, _ = sh(
+                [
+                    sys.executable, "-m", "lfm25_embedding_trainer.evaluation",
+                    "--model", str(model_dir), "--pairs", str(pairs),
+                    "--output", str(OUT / f"trained-{split}.json"),
+                    "--batch-size", str(profile.eval_batch_size),
+                ],
+                f"eval-{split}",
+            )
+            if code:
+                return 1
+        record["eval_rows"] = args.eval_rows
+        receipt = OUT / "run-receipt.json"
+        receipt.write_text(json.dumps(record, indent=2) + "\n")
+        api = HfApi()
+        api.create_repo(args.push_repo, private=True, exist_ok=True)
+        api.upload_folder(
+            repo_id=args.push_repo, repo_type="model", folder_path=str(model_dir),
+            commit_message="trained model",
+        )
+        for artifact in (receipt, OUT / "trained-dev.json", OUT / "trained-test.json"):
+            api.upload_file(
+                repo_id=args.push_repo, repo_type="model", path_or_fileobj=str(artifact),
+                path_in_repo=artifact.name, commit_message=artifact.name,
+            )
+        print("[push] model and receipt ->", args.push_repo, flush=True)
+    print("RUN-DONE", flush=True)
+    return 0
+
+
+def launch(args: argparse.Namespace) -> int:
+    """The Mac side: pack the pinned commit and start the run detached."""
+    repo = pathlib.Path(args.repo).resolve()
+    ref = args.ref or subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    colab = shutil.which("colab")
+    if colab is None:
+        raise SystemExit("colab is not on PATH")
+
+    def call(command: list[str]) -> int:
+        print("+", " ".join(command)[:220], flush=True)
+        return subprocess.call(command)
+
+    session = args.session or f"embed-{args.gpu.lower()}-{ref[:7]}"
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = pathlib.Path(tmp) / "repo.tar.gz"
+        subprocess.run(
+            ["git", "-C", str(repo), "archive", "--format=tar.gz", "-o", str(archive), ref],
+            check=True,
+        )
+        if call([colab, "new", "--gpu", args.gpu, "-s", session]):
+            return 1
+        if call([colab, "upload", str(archive), "embed-hard/repo.tar.gz", "-s", session]):
+            return 1
+        token = pathlib.Path.home() / ".cache/huggingface/token"
+        if token.is_file():
+            uploaded = call([colab, "upload", str(token), "embed-hard/hf_token", "-s", session])
+            if uploaded:
+                return 1
+        remote = [
+            "run", "--ref", ref, "--profile", args.profile,
+            "--rows", str(args.rows), "--train-steps", str(args.train_steps),
+            "--chunk-steps", str(args.chunk_steps), "--stages", args.stages,
+            "--eval-rows", str(args.eval_rows), "--mine-limit", str(args.mine_limit),
+            "--max-minutes", str(args.max_minutes), "--max-state-gib", str(args.max_state_gib),
+            "--dataset-repo", args.dataset_repo,
+            "--resume-repo", args.resume_repo, "--push-repo", args.push_repo,
+        ]
+        return call([
+            colab, "exec", "-s", session, "-f", str(pathlib.Path(__file__).resolve()),
+            "--detach", "--timeout", "0", "--", *remote,
+        ])
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="mode", required=True)
+
+    def shared(target: argparse.ArgumentParser, *, with_defaults: bool) -> None:
+        target.add_argument("--rows", type=int, default=4096 if with_defaults else None)
+        target.add_argument("--train-steps", type=int, default=0 if with_defaults else None)
+        # 40 steps is about 48 minutes at the measured 71.6 seconds per
+        # optimizer step of the L4 profile, leaving time to push the checkpoint.
+        target.add_argument("--chunk-steps", type=int, default=40)
+        target.add_argument("--eval-rows", type=int, default=2000)
+        target.add_argument("--mine-limit", type=int, default=0)
+        target.add_argument("--max-minutes", type=float, default=90.0)
+        # 90 minutes rests on the observed session life with a client attached
+        # (54 minutes to 2h10m on 2026-12-07); a runtime with no client was
+        # reclaimed about 20 minutes after the client died on 2026-12-12.
+        target.add_argument("--max-state-gib", type=float, default=4.0)
+        target.add_argument("--stages", default=",".join(STAGES))
+        target.add_argument("--dataset-repo", default=DEFAULT_DATASET_REPO)
+        target.add_argument("--resume-repo", default=DEFAULT_HUB_REPO)
+        target.add_argument("--push-repo", default=DEFAULT_HUB_REPO)
+
+    run_parser = sub.add_parser("run", help="run on the Colab VM")
+    run_parser.add_argument("--ref", required=True)
+    run_parser.add_argument("--profile", default="auto", help="profile key, or auto for the GPU")
+    shared(run_parser, with_defaults=False)
+    run_parser.set_defaults(func=run)
+    launch_parser = sub.add_parser("launch", help="start a run from the Mac")
+    launch_parser.add_argument("--gpu", default="L4", choices=sorted(("L4", "T4")))
+    launch_parser.add_argument("--session", default=None)
+    launch_parser.add_argument("--repo", default=str(pathlib.Path(__file__).resolve().parents[1]))
+    launch_parser.add_argument("--ref", default=None)
+    launch_parser.add_argument("--profile", default="auto", help="profile key, or auto for the GPU")
+    shared(launch_parser, with_defaults=True)
+    launch_parser.set_defaults(func=launch)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.chunk_steps < 1 or (args.mode == "launch" and args.train_steps < 1):
+        print("--chunk-steps and --train-steps must be positive", file=sys.stderr)
+        return 2
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

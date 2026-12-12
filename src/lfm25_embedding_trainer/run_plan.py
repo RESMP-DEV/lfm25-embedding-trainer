@@ -43,6 +43,24 @@ def is_due(step: int, every: int, total: int) -> bool:
     return every > 0 and step % every == 0 and step < total
 
 
+def next_chunk_steps(done: int, total: int, chunk: int) -> int:
+    """Steps for the next resumable chunk: ``chunk``, or what remains."""
+    if done < 0 or total < 0 or chunk <= 0:
+        raise ValueError("done and total must be non-negative and chunk positive")
+    return max(0, min(chunk, total - done))
+
+
+def fits_deadline(
+    remaining_seconds: float, estimated_seconds: float, reserve_seconds: float = 600.0
+) -> bool:
+    """Whether a chunk fits before the runtime's deadline.
+
+    ``reserve_seconds`` covers pushing the checkpoint after the chunk; a chunk
+    that cannot be pushed is a chunk of training lost when the runtime goes.
+    """
+    return remaining_seconds - reserve_seconds >= estimated_seconds
+
+
 def mined_cache_complete(path: str | Path, expected_rows: int) -> bool:
     """True only when the mined JSONL exists and holds exactly the expected rows."""
     path = Path(path)
