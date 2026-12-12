@@ -93,8 +93,8 @@ def login() -> None:
     print("[hf] logged in", flush=True)
 
 
-def prepare(dataset_repo: str, rows: int) -> dict:
-    """Extract the archive, install the package, and fetch the model and data."""
+def unpack() -> None:
+    """Extract the archive and install the trainer into the system python."""
     if not REPO.exists():
         archive = ROOT / "embed-hard/repo.tar.gz"
         if not archive.is_file():
@@ -111,6 +111,17 @@ def prepare(dataset_repo: str, rows: int) -> dict:
     # The editable install is read by new processes through a .pth file; a
     # running kernel only sees it through the path.
     sys.path.insert(0, str(REPO / "src"))
+
+
+def prepare(dataset_repo: str, rows: int, optimizer: str) -> dict:
+    """Install what the profile needs, then fetch the model and the data."""
+    import colab_lfm3_train as staging
+
+    staging.REPO_DIR = REPO
+    staging.DATA_DIR = DATA
+    if optimizer == "adamw8bit":
+        # Not a dependency of the package: only a profile that names it needs it.
+        sh([sys.executable, "-m", "pip", "install", "-q", "bitsandbytes"], "install-bitsandbytes")
     login()
     packaged = staging._prepare_base("embed")
     data = staging._download_dataset(dataset_repo)
@@ -258,7 +269,7 @@ def run(args: argparse.Namespace) -> int:
     import torch
 
     stages = parse_stages(args.stages)
-    staged = prepare(args.dataset_repo, args.rows)
+    unpack()
     from lfm25_embedding_trainer import run_plan
     from lfm25_embedding_trainer.gpu_profiles import PROFILES, profile_for
 
@@ -273,6 +284,7 @@ def run(args: argparse.Namespace) -> int:
                 f"{gpu_name} has no native bfloat16; {profile.key} needs it"
             )
     print("GPU", gpu_name, "PROFILE", json.dumps(profile.as_dict()), flush=True)
+    staged = prepare(args.dataset_repo, args.rows, profile.optimizer)
     plan = run_plan.build_plan(
         args.rows,
         profile.batch_size,
