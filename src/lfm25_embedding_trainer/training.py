@@ -52,6 +52,8 @@ class TrainConfig:
     rerank_instruction: str | None = None
     rerank_max_negatives: int = 8
     gradient_checkpointing: bool = False
+    checkpoint_every_steps: int = 0
+    validate_every_steps: int = 0
     optimizer: str = OPTIMIZER_ADAMW
 
     def __post_init__(self) -> None:
@@ -142,6 +144,15 @@ def _write_progress(path: Path, payload: dict[str, Any]) -> None:
     partial = path.with_suffix(path.suffix + ".partial")
     partial.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     partial.replace(path)
+
+
+def _due(step: int, every: int, total_steps: int) -> bool:
+    """Report whether a periodic action fires at this optimizer step.
+
+    ``every`` of zero disables the action. The final step never fires it,
+    because training saves and validates once more after the loop.
+    """
+    return every > 0 and step % every == 0 and step < total_steps
 
 
 def _identity_key(source: object, identifier: object) -> str:
@@ -615,6 +626,8 @@ def train(
     accumulated_loss = 0.0
     overflow_count = 0
     validation_metrics: dict[str, float] = {}
+    validation_history: list[dict[str, float]] = []
+    checkpoint_dir: Path | None = None
     try:
         for epoch in range(config.epochs):
             for batch_index, batch in enumerate(loader, 1):
@@ -727,6 +740,28 @@ def train(
                     }
                     _write_progress(output_dir / "training_progress.json", progress)
                     print(json.dumps(progress), flush=True)
+                if (
+                    _due(step, config.validate_every_steps, update_steps)
+                    and validation_pairs_path is not None
+                ):
+                    from .evaluation import evaluate
+
+                    periodic = evaluate(encoder, validation_pairs_path)
+                    # encode() leaves the model in eval mode; put it back so
+                    # the rest of the run trains with dropout and checkpointing.
+                    encoder.model.train()
+                    entry = {"step": float(step), **periodic}
+                    validation_history.append(entry)
+                    print(json.dumps({"validation_at_step": step, **periodic}), flush=True)
+                if _due(step, config.checkpoint_every_steps, update_steps):
+                    checkpoint_dir = output_dir.with_name(output_dir.name + "-checkpoint")
+                    encoder.save(checkpoint_dir)
+                    print(
+                        json.dumps(
+                            {"checkpoint_step": step, "checkpoint_dir": str(checkpoint_dir)}
+                        ),
+                        flush=True,
+                    )
                 if step >= update_steps:
                     break
             if step >= update_steps:
@@ -790,6 +825,8 @@ def train(
         "wandb_run_id": getattr(run, "id", None),
         "wandb_run_url": getattr(run, "url", None),
         "validation": validation_metrics,
+        "validation_history": validation_history,
+        "rolling_checkpoint_dir": str(checkpoint_dir) if checkpoint_dir else None,
     }
     (output_dir / "training_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return receipt
