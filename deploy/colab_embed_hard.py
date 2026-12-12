@@ -225,8 +225,48 @@ def resume_point(resume_repo: str) -> tuple[int, str | None]:
         allow_patterns=["checkpoint/*"],
         local_dir=str(OUT),
     )
+    # The snapshot lands in "checkpoint"; training resumes from "model-checkpoint".
+    downloaded = OUT / "checkpoint"
+    if downloaded.is_dir() and not checkpoint.is_dir():
+        shutil.move(str(downloaded), str(checkpoint))
     print(f"[resume] Hub checkpoint at step {step}", flush=True)
     return step, str(checkpoint)
+
+
+def push_mined(resume_repo: str, mined_path: str) -> None:
+    """Push the mined negatives, so a new runtime does not have to mine again."""
+    from huggingface_hub import HfApi
+
+    source = pathlib.Path(mined_path)
+    if not source.is_file():
+        return
+    api = HfApi()
+    api.create_repo(resume_repo, private=True, exist_ok=True)
+    api.upload_file(
+        repo_id=resume_repo,
+        repo_type="model",
+        path_or_fileobj=str(source),
+        path_in_repo=f"mined/{source.name}",
+        commit_message=f"mined negatives {source.name}",
+    )
+    print(f"[push] mined negatives -> {resume_repo}", flush=True)
+
+
+def fetch_mined(resume_repo: str, mined_path: str) -> bool:
+    """Fetch the mined negatives from the Hub; True when they are there."""
+    from huggingface_hub import hf_hub_download
+
+    target = pathlib.Path(mined_path)
+    name = target.name
+    try:
+        fetched = hf_hub_download(resume_repo, f"mined/{name}", repo_type="model")
+    except Exception as exc:  # noqa: BLE001 - any failure means it is not there
+        print("[resume] no mined negatives on the Hub:", type(exc).__name__, flush=True)
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(fetched, target)
+    print(f"[resume] mined negatives fetched to {target}", flush=True)
+    return True
 
 
 def push_checkpoint(resume_repo: str, step: int, max_state_gib: float) -> bool:
@@ -332,16 +372,26 @@ def run(args: argparse.Namespace) -> int:
         record["stages"]["mine"] = code
         if code:
             return 1
+        push_mined(args.resume_repo, plan.mined_path)
 
     step = 0
+    # A new runtime needs the negatives: from the Hub, or by mining again.
+    missing_negatives = "train" in stages and not run_plan.mined_cache_complete(
+        plan.mined_path, args.rows
+    )
+    if missing_negatives and not fetch_mined(args.resume_repo, plan.mined_path):
+        code, _ = sh(list(plan.mine), "mine")
+        if code:
+            return 1
+        push_mined(args.resume_repo, plan.mined_path)
     if "train" in stages:
         step, resume_from = resume_point(args.resume_repo)
-        if args.eval_rows:
-            # A finished run validates once at the end: on the Colab slice,
-            # not the full dev split.
-            run_plan.slice_jsonl(
-                DATA / "dev.jsonl", OUT / "validation-pairs.jsonl", args.eval_rows
-            )
+    if "train" in stages and args.eval_rows:
+        # A finished run validates once at the end: on the Colab slice, not the
+        # full dev split.
+        run_plan.slice_jsonl(
+            DATA / "dev.jsonl", OUT / "validation-pairs.jsonl", args.eval_rows
+        )
         print(f"[train] resuming from step {step} of {plan.expected_steps}", flush=True)
         seconds_per_step = None
         while step < plan.expected_steps:
