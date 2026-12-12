@@ -393,10 +393,12 @@ def run(args: argparse.Namespace) -> int:
         push_mined(args.resume_repo, plan.mined_path)
     if "train" in stages:
         step, resume_from = resume_point(args.resume_repo)
-    if "train" in stages and args.eval_rows:
-        # A finished run validates once at the end: on the Colab slice, not the
-        # full dev split.
-        run_plan.slice_jsonl(DATA / "dev.jsonl", OUT / "validation-pairs.jsonl", args.eval_rows)
+        if args.eval_rows:
+            # A finished run validates once at the end: on the Colab slice, not
+            # the full dev split.
+            run_plan.slice_jsonl(
+                DATA / "dev.jsonl", OUT / "validation-pairs.jsonl", args.eval_rows
+            )
         print(f"[train] resuming from step {step} of {plan.expected_steps}", flush=True)
         seconds_per_step = None
         while step < plan.expected_steps:
@@ -441,6 +443,15 @@ def run(args: argparse.Namespace) -> int:
             resume_from = str(OUT / CHECKPOINT_NAME)
         record["stages"]["train_step"] = step
         print(f"[train] at step {step}/{plan.expected_steps}", flush=True)
+        if step == 0 and plan.expected_steps > 0:
+            # A run that trained nothing must not print RUN-DONE: the earlier
+            # version gated the whole loop on --eval-rows and did exactly that.
+            print(
+                "[train] no step was trained, so this run did nothing; "
+                "refusing to report success",
+                flush=True,
+            )
+            return 1
 
     if "eval" in stages and step >= plan.expected_steps:
         from huggingface_hub import HfApi
@@ -480,6 +491,19 @@ def run(args: argparse.Namespace) -> int:
             folder_path=str(model_dir),
             commit_message="trained model",
         )
+        # A run that skipped the baseline stage still publishes it. The
+        # artifacts sit on the Hub beside the checkpoints, and a fresh runtime
+        # that trained straight from the mined negatives has no local copy.
+        from huggingface_hub import hf_hub_download
+
+        for name in ("baseline-dev.json", "baseline-test.json"):
+            target = OUT / name
+            if not target.is_file():
+                fetched = hf_hub_download(
+                    args.resume_repo, f"baseline/{name}", repo_type="model"
+                )
+                shutil.copyfile(fetched, target)
+                print(f"[baseline] fetched {name} from the Hub", flush=True)
         for artifact in (
             receipt,
             OUT / "baseline-dev.json",
