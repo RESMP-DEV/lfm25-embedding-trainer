@@ -749,12 +749,8 @@ def train(
             if state.get("torch_rng_state") is not None:
                 torch.set_rng_state(state["torch_rng_state"])
             if state.get("cuda_rng_state") is not None and encoder.device_type == "cuda":
-                torch.cuda.set_rng_state_all(
-                    [
-                        item.to(encoder.device) if hasattr(item, "to") else item
-                        for item in state["cuda_rng_state"]
-                    ]
-                )
+                # Saved RNG states are CPU byte tensors and must stay that way.
+                torch.cuda.set_rng_state_all(state["cuda_rng_state"])
         else:
             # Weights and position only (the state file was too large to keep):
             # the learning-rate schedule is fast-forwarded to the same step,
