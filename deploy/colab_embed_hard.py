@@ -303,7 +303,65 @@ def push_checkpoint(resume_repo: str, step: int, max_state_gib: float) -> bool:
         f"(optimizer state {'included' if with_state else 'left on the VM: too large'})",
         flush=True,
     )
+    # Every checkpoint commit stores another full copy of the weights and the
+    # optimizer state. Four of them filled the org's private storage on
+    # 2026-12-12 and the fourth push failed with a 400.
+    prune_superseded(resume_repo)
     return with_state
+
+
+def prune_supported() -> bool:
+    """Whether this runtime's Hub library can delete superseded LFS objects."""
+    from huggingface_hub import HfApi
+
+    return all(
+        hasattr(HfApi, name)
+        for name in ("list_lfs_files", "permanently_delete_lfs_files")
+    )
+
+
+def prune_superseded(resume_repo: str) -> float:
+    """Delete checkpoint objects that ``main`` no longer points at.
+
+    Only files under ``checkpoint/`` are ever dropped, so the mined negatives
+    and the baselines cannot be touched. Returns the GiB removed, or -1 when
+    the prune could not run: the checkpoint is already pushed by then, so a
+    failed prune is reported and the run continues.
+    """
+    try:
+        from huggingface_hub import HfApi
+        from huggingface_hub.utils import build_hf_headers, get_session
+
+        api = HfApi()
+        listing = get_session().get(
+            f"https://huggingface.co/api/models/{resume_repo}/tree/main",
+            params={"recursive": "true", "expand": "true"},
+            headers=build_hf_headers(token=api.token),
+            timeout=60,
+        )
+        listing.raise_for_status()
+        current = {
+            (item["path"], (item.get("lfs") or {}).get("oid"))
+            for item in listing.json()
+        }
+        drop = [
+            item
+            for item in api.list_lfs_files(resume_repo)
+            if item.filename.startswith("checkpoint/")
+            and (item.filename, item.file_oid) not in current
+        ]
+        if not drop:
+            return 0.0
+        api.permanently_delete_lfs_files(resume_repo, drop, rewrite_history=True)
+    except Exception as exc:  # noqa: BLE001 - the pushed checkpoint stands
+        print(
+            f"[push] could not prune superseded checkpoints: {type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        return -1.0
+    freed = sum(item.size for item in drop) / 2**30
+    print(f"[push] pruned {len(drop)} superseded checkpoint objects, {freed:.2f} GiB", flush=True)
+    return freed
 
 
 def parse_stages(text: str) -> list[str]:
@@ -392,6 +450,17 @@ def run(args: argparse.Namespace) -> int:
             return 1
         push_mined(args.resume_repo, plan.mined_path)
     if "train" in stages:
+        import huggingface_hub
+
+        if not prune_supported():
+            # Without the prune every checkpoint adds about 6.5 GiB of org
+            # storage, and the run fails at a push after two more of them.
+            raise SystemExit(
+                f"huggingface_hub {huggingface_hub.__version__} cannot delete superseded "
+                "LFS objects, so resuming through the Hub would exhaust private storage; "
+                "upgrade it before launching"
+            )
+        print(f"[push] huggingface_hub {huggingface_hub.__version__}; prune supported", flush=True)
         step, resume_from = resume_point(args.resume_repo)
         if args.eval_rows:
             # A finished run validates once at the end: on the Colab slice, not

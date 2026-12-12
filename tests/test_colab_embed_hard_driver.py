@@ -49,3 +49,32 @@ def test_the_campaign_reports_the_highest_step_a_log_proves():
 def test_a_log_with_no_step_evidence_reads_as_zero():
     module = campaign()
     assert module.reached_step("[prepare] staged\nRUN-DONE\n") == 0
+
+
+def test_every_checkpoint_push_prunes_the_superseded_objects():
+    # Four checkpoint commits stored four full copies and filled the org's
+    # private storage on 2026-12-12.
+    text = source()
+    body = text[text.index("def push_checkpoint") : text.index("def prune_supported")]
+    assert "prune_superseded(resume_repo)" in body
+
+
+def test_the_prune_can_only_drop_files_under_checkpoint():
+    text = source()
+    body = text[text.index("def prune_superseded") : text.index("def parse_stages")]
+    assert 'item.filename.startswith("checkpoint/")' in body
+    assert "rewrite_history=True" in body
+
+
+def test_the_run_refuses_to_train_when_the_prune_is_unsupported():
+    text = source()
+    assert "cannot delete superseded " in text
+    assert "prune_supported()" in text
+
+
+def test_the_campaign_takes_the_larger_of_log_and_hub_step():
+    module = campaign()
+    import inspect
+
+    assert "hub_step(args.resume_repo)" in inspect.getsource(module.main)
+    assert "max(reached_step(log), from_hub)" in inspect.getsource(module.main)

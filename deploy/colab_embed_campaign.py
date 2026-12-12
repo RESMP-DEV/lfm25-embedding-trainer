@@ -16,10 +16,12 @@ continues the run.
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 DRIVER = pathlib.Path(__file__).resolve().parent / "colab_embed_hard.py"
@@ -53,6 +55,32 @@ def job_status(job: str) -> tuple[str, int | None]:
                 return "exit", int(parts[parts.index("exit") + 1])
             return (parts[2] if len(parts) > 2 else "unknown"), None
     return "unknown", None
+
+
+def hub_step(resume_repo: str) -> int:
+    """The step the Hub's ``progress.json`` names, or 0 when it cannot be read.
+
+    The driver prints its step only when a session ends cleanly, so a session
+    that crashed after three good checkpoints read as step 0. The Hub record
+    is written by every successful push.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        done = subprocess.run(
+            [
+                "hf", "download", resume_repo, "progress.json",
+                "--repo-type", "model", "--local-dir", tmp,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        path = pathlib.Path(tmp) / "progress.json"
+        if done.returncode or not path.is_file():
+            return 0
+        try:
+            return int(json.loads(path.read_text()).get("step", 0))
+        except (TypeError, ValueError):
+            return 0
 
 
 def wait_for(job: str, every_s: float) -> int | None:
@@ -130,10 +158,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         code = wait_for(job.group(1), args.poll_seconds)
         log = text(JOBS / job.group(1) / "output.log")
-        step = reached_step(log)
+        from_hub = hub_step(args.resume_repo)
+        step = max(reached_step(log), from_hub)
         print(
             f"[campaign] session {session} job {job.group(1)} exit {code} "
-            f"at step {step}/{args.until_step}",
+            f"at step {step}/{args.until_step} (Hub {from_hub})",
             flush=True,
         )
         run(["colab", "stop", "-s", session])
