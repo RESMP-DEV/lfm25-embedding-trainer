@@ -91,7 +91,9 @@ def _logged(command: list[str], log_path: Path) -> None:
         assert process.stdout is not None
         for line in process.stdout:
             sys.stdout.write(line)
+            sys.stdout.flush()
             log.write(line)
+            log.flush()
         code = process.wait()
     if code != 0:
         raise RuntimeError(f"command failed ({code}): {command[:3]}... log: {log_path}")
