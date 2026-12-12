@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "tool": "cleanup-desk",
+  "measured_at": "2026-12-12T03:47:41+00:00",
+  "source_revision": "7a21e73d3046f993c96c1b8c7dc77dde4b4a1357",
+  "settings": {
+    "loc_threshold": 1000
+  },
+  "file_ceilings": {},
+  "ceilings": {
+    "hygiene.duplicate-block": 1,
+    "hygiene.stale-reference": 3
+  }
+}
