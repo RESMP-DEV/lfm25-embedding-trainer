@@ -22,10 +22,12 @@ def test_l4_profile_uses_its_native_bfloat16():
     profile = gpu_profiles.profile_for("NVIDIA L4")
     assert profile.native_bfloat16 is True
     assert profile.precision == "bf16"
-    assert "L4 memory probe 2026-12-12" in profile.basis
-    assert profile.seconds_per_example > 0
-    # 18.28 GiB reserved on a 22.03 GiB card leaves room for a longer batch.
-    assert profile.reserved_gib < profile.memory_gib
+    # The default row is measured on real mined negatives, not the synthetic ones.
+    assert "a real chunk on 2026-12-12" in profile.basis
+    assert profile.seconds_per_example == 2.07
+    # 20.86 GiB reserved on a 22.03 GiB card: about 1.2 GiB of headroom.
+    assert profile.reserved_gib == 20.86
+    assert profile.memory_gib - profile.reserved_gib > 1.0
     # Same batch width and effective batch as the L40S run.
     assert (profile.batch_size, profile.batch_size * profile.gradient_accumulation_steps) == (8, 32)
 

@@ -305,6 +305,12 @@ def run(args: argparse.Namespace) -> int:
     record: dict = {"profile": profile.as_dict(), "plan": plan.as_dict(), "stages": {}}
 
     if "baseline" in stages and not (OUT / "baseline-test.json").is_file():
+        if args.eval_rows:
+            # With a slice, the plan scores the slices; they have to exist.
+            for split in ("dev", "test"):
+                target = OUT / f"baseline-{split}.jsonl"
+                if not target.is_file():
+                    run_plan.slice_jsonl(DATA / f"{split}.jsonl", target, args.eval_rows)
         for name in ("baseline_dev", "baseline_test"):
             code, _ = sh(list(getattr(plan, name)), name)
             record["stages"][name] = code

@@ -36,10 +36,12 @@ class GpuProfile:
         return asdict(self)
 
 
-# The L4 numbers come from one probe on 2026-12-12: an NVIDIA L4 with
-# 22.03 GiB, torch 2.14.1+cu130, LFM3-1.7B-Base, max_length 512, gradient
-# checkpointing on, seven mined negatives per row, six optimizer steps per arm.
-# "Reserved" is torch's peak reserved memory, against 22.03 GiB on the card.
+# The L4 numbers come from runs on 2026-12-12: an NVIDIA L4 with 22.03 GiB,
+# torch 2.14.1+cu130, LFM3-1.7B-Base, max_length 512, gradient checkpointing
+# on. "Reserved" is torch's peak reserved memory, against 22.03 GiB on the
+# card. Where a row says "probe" the negatives were synthetic (the positive
+# repeated seven times, six steps per arm); the default row was re-measured on
+# real mined negatives.
 _L4_PROBE = "L4 memory probe 2026-12-12"
 
 PROFILES: dict[str, GpuProfile] = {
@@ -70,12 +72,16 @@ PROFILES: dict[str, GpuProfile] = {
         batch_size=8,
         gradient_accumulation_steps=4,
         eval_batch_size=32,
-        seconds_per_example=2.24,
-        reserved_gib=18.28,
+        seconds_per_example=2.07,
+        reserved_gib=20.86,
         basis=(
-            f"{_L4_PROBE}: arm D, 17.89 s per step of 8 examples, 18.28 GiB "
-            "reserved of 22.03. Same batch width and effective batch as the "
-            "L40S run, and the 8-bit optimizer state serialized with torch.save"
+            "a real chunk on 2026-12-12: 256 mined rows, six optimizer steps of "
+            "32 examples in 397 s (2.07 s per example), 20.86 GiB reserved of "
+            "22.03 on seven mined negatives per row. The earlier probe with "
+            "synthetic negatives measured 18.28 GiB and 2.24 s per example, so "
+            "real negatives cost more memory. Same batch width and effective "
+            "batch as the L40S run; the 8-bit state file was 3.27 GiB and "
+            "pushed after the chunk"
         ),
     ),
     "L4-full-adamw": GpuProfile(
@@ -94,7 +100,9 @@ PROFILES: dict[str, GpuProfile] = {
             "of 8 examples, 19.96 GiB reserved. Full AdamW moments, one in-batch "
             "negative instead of seven, and a state file of about 13.6 GB that "
             "is not pushed after each chunk. Full AdamW at batch 8 left only "
-            "0.64 GiB reserved headroom (arm A, 21.39 GiB) and is not a profile"
+            "0.64 GiB reserved headroom (arm A, 21.39 GiB) and is not a profile. "
+            "Measured with synthetic negatives; real ones cost the default "
+            "profile 2.6 GiB more"
         ),
     ),
 }
