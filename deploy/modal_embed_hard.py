@@ -244,7 +244,6 @@ def _run_pipeline(
     # after _sync_repo; the container's image install predates this module.
     from lfm25_embedding_trainer.run_plan import build_plan, mined_cache_complete, slice_jsonl
 
-
     _stage("download-data", timings)
     data = _download_dataset(dataset_repo)
     train_rows = _count_rows(data["train.jsonl"])
