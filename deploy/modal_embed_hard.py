@@ -329,11 +329,19 @@ def _run_pipeline(
     )
 
     _stage("baseline", timings)
-    if eval_rows > 0:
-        for split in ("dev", "test"):
-            slice_jsonl(data[f"{split}.jsonl"], run_dir / f"baseline-{split}.jsonl", eval_rows)
-    _logged(list(plan.baseline_dev), logs / "baseline-dev.log")
-    _logged(list(plan.baseline_test), logs / "baseline-test.log")
+    # The untrained base does not change between launches of the same run, and
+    # scoring it on the full splits took about 50 minutes on 2026-12-12.
+    baseline_kept = eval_rows == 0 and all(
+        (run_dir / f"baseline-{split}.json").is_file() for split in ("dev", "test")
+    )
+    if baseline_kept:
+        print("[baseline] both full-split results exist, skipping")
+    else:
+        if eval_rows > 0:
+            for split in ("dev", "test"):
+                slice_jsonl(data[f"{split}.jsonl"], run_dir / f"baseline-{split}.jsonl", eval_rows)
+        _logged(list(plan.baseline_dev), logs / "baseline-dev.log")
+        _logged(list(plan.baseline_test), logs / "baseline-test.log")
     _finish("baseline", timings)
 
     _stage("mine", timings)
