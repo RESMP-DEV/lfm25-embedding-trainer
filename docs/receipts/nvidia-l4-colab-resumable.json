@@ -1,0 +1,175 @@
+{
+  "observed_at": "2026-12-12",
+  "scope": "NVIDIA L4 on Google Colab: memory probe of the embedding trainer, a resumable training chunk, and a resume on a second runtime",
+  "hardware": {
+    "gpu": "NVIDIA L4",
+    "compute_capability": "8.9",
+    "vram_gib": 22.03,
+    "native_bfloat16": true,
+    "host": "Google Colab, separate runtimes"
+  },
+  "software": {
+    "torch": "2.14.1+cu130",
+    "optimizer_package": "bitsandbytes for the 8-bit AdamW",
+    "trainer_branch": "lfm3-embed-colab-l4"
+  },
+  "model": {
+    "id": "LiquidAI/LFM3-1.7B-Base",
+    "revision": "52affabf8b04f9e77dda82287582feff984472a0",
+    "layout": "Sentence Transformers, last-token pooling, dimension 2048",
+    "max_length": 512,
+    "gradient_checkpointing": true
+  },
+  "memory_probe": {
+    "method": "six optimizer steps per arm on 256 rows with the positive repeated as seven negatives; peak memory from the training receipt",
+    "arms": {
+      "A-adamw-bf16-b8-a1": {
+        "rc": 0,
+        "wall_s": 132.4,
+        "peak_alloc_gib": 18.59,
+        "peak_reserved_gib": 21.39,
+        "steps": 6,
+        "train_s": 107.8,
+        "s_per_step": 17.97,
+        "accelerator": "NVIDIA L4"
+      },
+      "B-adamw-bf16-b2-a4": {
+        "rc": 0,
+        "wall_s": 98.4,
+        "peak_alloc_gib": 17.0,
+        "peak_reserved_gib": 19.96,
+        "steps": 6,
+        "train_s": 86.6,
+        "s_per_step": 14.43,
+        "accelerator": "NVIDIA L4"
+      },
+      "C-adamw-bf16-b1-a8": {
+        "rc": 0,
+        "wall_s": 88.0,
+        "peak_alloc_gib": 16.67,
+        "peak_reserved_gib": 18.63,
+        "steps": 6,
+        "train_s": 76.3,
+        "s_per_step": 12.72,
+        "accelerator": "NVIDIA L4"
+      },
+      "D-adamw8bit-bf16-b8-a1": {
+        "rc": 0,
+        "wall_s": 122.8,
+        "peak_alloc_gib": 15.43,
+        "peak_reserved_gib": 18.28,
+        "steps": 6,
+        "train_s": 107.4,
+        "s_per_step": 17.89,
+        "accelerator": "NVIDIA L4"
+      },
+      "E-adamw8bit-bf16-b4-a2": {
+        "rc": 0,
+        "wall_s": 113.1,
+        "peak_alloc_gib": 15.39,
+        "peak_reserved_gib": 16.29,
+        "steps": 6,
+        "train_s": 100.1,
+        "s_per_step": 16.68,
+        "accelerator": "NVIDIA L4"
+      },
+      "F-adamw-fp16-b8-a1": {
+        "rc": 1,
+        "wall_s": 31.4,
+        "error_tail": "\u2502\n\u2502 \u2771 275 \u2502   \u2502   \u2502   \u2502   \u2502   \u2502   raise ValueError(\"Attempting to unscale FP16   \u2502\n\u2502       gradients.\")                                                           \u2502\n\u2502   276 \u2502   \u2502   \u2502   \u2502   \u2502   if param.grad.is_sparse:                           \u2502\n\u2502   277 \u2502   \u2502   \u2502   \u2502   \u2502   \u2502   # is_coalesced() == False means the sparse     \u2502\n\u2502       grad has values with duplicate indices.                                \u2502\n\u2502   278 \u2502   \u2502   \u2502   \u2502   \u2502   \u2502   # coalesce() deduplicates indices and adds all \u2502\n\u2502       values that have the same index.                                       \u2502\n\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f\nValueError: Attempting to unscale FP16 gradients.\n"
+      }
+    },
+    "eight_bit_optimizer_state_serializes": true,
+    "fp16_arm": "failed at its first optimizer step on this build: Attempting to unscale FP16 gradients. The README's live validation of the fp16 path is on PyTorch 2.12 under ROCm."
+  },
+  "resumable_run": {
+    "rows": 512,
+    "train_steps": 12,
+    "chunk_steps": 6,
+    "batch_size": 8,
+    "gradient_accumulation_steps": 4,
+    "optimizer": "adamw8bit",
+    "precision": "bf16",
+    "first_runtime": {
+      "job": "20261211-235546-52af27",
+      "exit_code": 0,
+      "mine_seconds": 79.0,
+      "chunk_seconds": 417.4,
+      "checkpoint_step": 6,
+      "stopped_at_deadline": true,
+      "checkpoint_pushed_with_optimizer_state": true
+    },
+    "second_runtime": {
+      "first_attempt": {
+        "job": "20261212-001024-d81bfd",
+        "resumed": {
+          "from_step": 6,
+          "optimizer_state_restored": true,
+          "scheduler_restored": true
+        },
+        "outcome": "the client lost its kernel connection mid-chunk; the kernel finished the chunk and pushed step 12 before it was restarted"
+      },
+      "final_attempt": {
+        "job": "20261212-003557-650230",
+        "exit_code": 0,
+        "found_on_hub": "step 12",
+        "eval_seconds": {
+          "dev": 20.3,
+          "test": 20.2
+        },
+        "model_and_receipt_pushed": true
+      }
+    },
+    "checkpoint_bytes": {
+      "model.safetensors": 3457633736,
+      "training-state.pt": 3513110511,
+      "training-position.json": 134
+    },
+    "earlier_chunk_on_real_mined_negatives": {
+      "optimizer_steps": 6,
+      "stopped_early": true,
+      "duration_seconds": 397.19,
+      "batches_seen": 24,
+      "peak_memory_reserved_bytes": 22391291904
+    },
+    "eval_rows": 64,
+    "metrics": {
+      "baseline_dev": {
+        "queries": 64,
+        "mrr": 0.0952246075165508
+      },
+      "baseline_test": {
+        "queries": 63,
+        "mrr": 0.10347751287815103
+      },
+      "trained_dev": {
+        "queries": 64,
+        "mrr": 0.2495959780474576,
+        "recall_at_1": 0.15625,
+        "recall_at_10": 0.390625
+      },
+      "trained_test": {
+        "queries": 63,
+        "mrr": 0.2942021979865713,
+        "recall_at_1": 0.1746031746031746,
+        "recall_at_10": 0.5079365079365079
+      }
+    }
+  },
+  "checks": {
+    "eight_bit_adamw_at_batch_8_fits": true,
+    "chunk_ends_at_a_saved_checkpoint": true,
+    "checkpoint_pushed_to_a_private_hub_repository": true,
+    "second_runtime_resumes_from_hub_with_optimizer_state": true
+  },
+  "non_claims": [
+    "a 512-row, 12-step run exercises the mechanism; it is not a model result",
+    "full AdamW state of about 13.6 GB was not written to disk; only the 8-bit state was measured",
+    "the T4 row of the profile is unmeasured",
+    "the eval numbers come from 63 and 64 queries of a 512-row, 12-step run; they show the mechanism and are not a model result"
+  ],
+  "hub_repositories": [
+    "RESMP-DEV/LFM3-1.7B-Embed-colab-smoke",
+    "RESMP-DEV/LFM3-1.7B-Embed-colab-smoke2"
+  ]
+}

@@ -37,6 +37,12 @@ native environment. See [Training with NVIDIA Docker](docs/DOCKER.md). Docker is
 CUDA model loading and embedding export are live-validated on a 24 GB RTX 3090 Ti; see the
 [sanitized container receipt](docs/receipts/nvidia-rtx3090ti-cuda-container.json).
 
+Resumable training on a Colab NVIDIA L4 (22 GB) is measured in the
+[L4 receipt](docs/receipts/nvidia-l4-colab-resumable.json): 8-bit AdamW at batch 8 reserves 20.9 GiB,
+and a run split across runtimes resumed from the Hub with its optimizer state. `deploy/colab_embed_hard.py`
+runs a plan there in chunks that are each pushed before the next starts. The settings per GPU tier live in
+`lfm25_embedding_trainer.gpu_profiles`; a tier without a measurement is refused, not guessed.
+
 ## Why the embedding checkpoint?
 
 `LFM2.5-Encoder-350M` is a bidirectional backbone. `LFM2.5-Embedding-350M` starts from that

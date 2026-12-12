@@ -480,7 +480,13 @@ def run(args: argparse.Namespace) -> int:
             folder_path=str(model_dir),
             commit_message="trained model",
         )
-        for artifact in (receipt, OUT / "trained-dev.json", OUT / "trained-test.json"):
+        for artifact in (
+            receipt,
+            OUT / "baseline-dev.json",
+            OUT / "baseline-test.json",
+            OUT / "trained-dev.json",
+            OUT / "trained-test.json",
+        ):
             api.upload_file(
                 repo_id=args.push_repo,
                 repo_type="model",
