@@ -498,5 +498,13 @@ class EmbeddingEncoder:
         # Training may deliberately truncate batches below the architecture limit.
         # Do not persist that transient value as the checkpoint's maximum length.
         self.model.max_seq_length = self.maximum_length
+        # save_pretrained leaves the model in evaluation mode. A training loop
+        # that keeps going after a checkpoint would then run without gradient
+        # checkpointing: measured on 2026-12-12, 12.9 GiB per step before the
+        # save and an out-of-memory failure after it. Saving must not change
+        # the mode.
+        was_training = self.model.training
         self.model.save_pretrained(str(directory), safe_serialization=True)
         _ship_remote_code(self.model[0].auto_model.__class__, directory)
+        if was_training and not self.model.training:
+            self.model.train()
