@@ -733,6 +733,7 @@ def train(
     optimizer_state_restored = False
     scheduler_restored = False
     stopped_early = False
+    last_checkpoint_step = 0
     if resume_dir is not None:
         position = load_training_position(resume_dir)
         start_step = int(position["step"])
@@ -913,6 +914,7 @@ def train(
                 if _due(step, config.checkpoint_every_steps, update_steps) or stopping:
                     checkpoint_dir = output_dir.with_name(output_dir.name + "-checkpoint")
                     encoder.save(checkpoint_dir)
+                    last_checkpoint_step = step
                     save_training_state(
                         checkpoint_dir,
                         step=step,
@@ -936,6 +938,29 @@ def train(
                     break
             if stopped_early or step >= update_steps:
                 break
+        # A run can end without its cadence firing (a short epoch). When the
+        # run is chunked it still leaves a checkpoint at its last step, or the
+        # next chunk would restart from an older position.
+        chunked = config.stop_after_steps > 0 or config.resume_from is not None
+        if chunked and step != last_checkpoint_step:
+            checkpoint_dir = output_dir.with_name(output_dir.name + "-checkpoint")
+            encoder.save(checkpoint_dir)
+            save_training_state(
+                checkpoint_dir,
+                step=step,
+                batches_seen=batches_seen,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                overflow_count=overflow_count,
+                elapsed_seconds=time.monotonic() - started_clock,
+            )
+            print(
+                json.dumps(
+                    {"checkpoint_step": step, "checkpoint_dir": str(checkpoint_dir), "final": True}
+                ),
+                flush=True,
+            )
         if step == 0:
             raise RuntimeError("training completed without a successful optimizer step")
         # A run stopped for a later chunk validates once, when it is finished.

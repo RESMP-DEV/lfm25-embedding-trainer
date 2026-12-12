@@ -330,9 +330,7 @@ def run(args: argparse.Namespace) -> int:
         profile = PROFILES[args.profile]
         native = torch.cuda.is_bf16_supported(including_emulation=False)
         if profile.native_bfloat16 and not native:
-            raise SystemExit(
-                f"{gpu_name} has no native bfloat16; {profile.key} needs it"
-            )
+            raise SystemExit(f"{gpu_name} has no native bfloat16; {profile.key} needs it")
     print("GPU", gpu_name, "PROFILE", json.dumps(profile.as_dict()), flush=True)
     staged = prepare(args.dataset_repo, args.rows, profile.optimizer)
     plan = run_plan.build_plan(
@@ -351,6 +349,15 @@ def run(args: argparse.Namespace) -> int:
         eval_batch_size=profile.eval_batch_size,
     )
     print("PLAN", json.dumps(plan.as_dict())[:1600], flush=True)
+    achievable = run_plan.epoch_steps(
+        args.rows, profile.batch_size, profile.gradient_accumulation_steps
+    )
+    if args.train_steps > achievable:
+        raise SystemExit(
+            f"--train-steps {args.train_steps} is beyond one epoch of {args.rows} rows "
+            f"at batch {profile.batch_size} x {profile.gradient_accumulation_steps}: "
+            f"{achievable} steps. Raise --rows or lower --train-steps."
+        )
     deadline = time.monotonic() + args.max_minutes * 60
     record: dict = {"profile": profile.as_dict(), "plan": plan.as_dict(), "stages": {}}
 
@@ -389,16 +396,12 @@ def run(args: argparse.Namespace) -> int:
     if "train" in stages and args.eval_rows:
         # A finished run validates once at the end: on the Colab slice, not the
         # full dev split.
-        run_plan.slice_jsonl(
-            DATA / "dev.jsonl", OUT / "validation-pairs.jsonl", args.eval_rows
-        )
+        run_plan.slice_jsonl(DATA / "dev.jsonl", OUT / "validation-pairs.jsonl", args.eval_rows)
         print(f"[train] resuming from step {step} of {plan.expected_steps}", flush=True)
         seconds_per_step = None
         while step < plan.expected_steps:
             remaining = deadline - time.monotonic()
-            estimate = (
-                seconds_per_step * args.chunk_steps * 1.25 if seconds_per_step else 0.0
-            )
+            estimate = seconds_per_step * args.chunk_steps * 1.25 if seconds_per_step else 0.0
             if seconds_per_step and not run_plan.fits_deadline(remaining, estimate):
                 print(f"[train] out of time at step {step}; relaunch to continue", flush=True)
                 break
@@ -411,7 +414,10 @@ def run(args: argparse.Namespace) -> int:
                 stop_after_steps=stop_after,
             )
             argv = [
-                sys.executable, "-m", "lfm25_embedding_trainer.cli", *plan.train[1:],
+                sys.executable,
+                "-m",
+                "lfm25_embedding_trainer.cli",
+                *plan.train[1:],
             ]
             argv[argv.index("--config") + 1] = str(config)
             if args.eval_rows and "--validation-pairs" in argv:
@@ -420,7 +426,16 @@ def run(args: argparse.Namespace) -> int:
             code, elapsed = sh(argv, f"train-{step}-{step + stop_after}")
             if code:
                 return 1
-            step = int(local_position(OUT / CHECKPOINT_NAME).get("step", 0))
+            reached = int(local_position(OUT / CHECKPOINT_NAME).get("step", 0))
+            if reached <= step:
+                # Repeating a chunk that cannot advance would run until the deadline.
+                print(
+                    f"[train] the chunk from step {step} ended at {reached}; stopping "
+                    "instead of repeating it",
+                    flush=True,
+                )
+                return 1
+            step = reached
             seconds_per_step = elapsed / max(1, stop_after)
             push_checkpoint(args.resume_repo, step, args.max_state_gib)
             resume_from = str(OUT / CHECKPOINT_NAME)
@@ -438,10 +453,17 @@ def run(args: argparse.Namespace) -> int:
                 pairs = run_plan.slice_jsonl(pairs, slice_file, args.eval_rows)
             code, _ = sh(
                 [
-                    sys.executable, "-m", "lfm25_embedding_trainer.evaluation",
-                    "--model", str(model_dir), "--pairs", str(pairs),
-                    "--output", str(OUT / f"trained-{split}.json"),
-                    "--batch-size", str(profile.eval_batch_size),
+                    sys.executable,
+                    "-m",
+                    "lfm25_embedding_trainer.evaluation",
+                    "--model",
+                    str(model_dir),
+                    "--pairs",
+                    str(pairs),
+                    "--output",
+                    str(OUT / f"trained-{split}.json"),
+                    "--batch-size",
+                    str(profile.eval_batch_size),
                 ],
                 f"eval-{split}",
             )
@@ -453,13 +475,18 @@ def run(args: argparse.Namespace) -> int:
         api = HfApi()
         api.create_repo(args.push_repo, private=True, exist_ok=True)
         api.upload_folder(
-            repo_id=args.push_repo, repo_type="model", folder_path=str(model_dir),
+            repo_id=args.push_repo,
+            repo_type="model",
+            folder_path=str(model_dir),
             commit_message="trained model",
         )
         for artifact in (receipt, OUT / "trained-dev.json", OUT / "trained-test.json"):
             api.upload_file(
-                repo_id=args.push_repo, repo_type="model", path_or_fileobj=str(artifact),
-                path_in_repo=artifact.name, commit_message=artifact.name,
+                repo_id=args.push_repo,
+                repo_type="model",
+                path_or_fileobj=str(artifact),
+                path_in_repo=artifact.name,
+                commit_message=artifact.name,
             )
         print("[push] model and receipt ->", args.push_repo, flush=True)
     print("RUN-DONE", flush=True)
@@ -469,9 +496,15 @@ def run(args: argparse.Namespace) -> int:
 def launch(args: argparse.Namespace) -> int:
     """The Mac side: pack the pinned commit and start the run detached."""
     repo = pathlib.Path(args.repo).resolve()
-    ref = args.ref or subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-    ).stdout.strip()
+    ref = (
+        args.ref
+        or subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    )
     colab = shutil.which("colab")
     if colab is None:
         raise SystemExit("colab is not on PATH")
@@ -497,18 +530,49 @@ def launch(args: argparse.Namespace) -> int:
             if uploaded:
                 return 1
         remote = [
-            "run", "--ref", ref, "--profile", args.profile,
-            "--rows", str(args.rows), "--train-steps", str(args.train_steps),
-            "--chunk-steps", str(args.chunk_steps), "--stages", args.stages,
-            "--eval-rows", str(args.eval_rows), "--mine-limit", str(args.mine_limit),
-            "--max-minutes", str(args.max_minutes), "--max-state-gib", str(args.max_state_gib),
-            "--dataset-repo", args.dataset_repo,
-            "--resume-repo", args.resume_repo, "--push-repo", args.push_repo,
+            "run",
+            "--ref",
+            ref,
+            "--profile",
+            args.profile,
+            "--rows",
+            str(args.rows),
+            "--train-steps",
+            str(args.train_steps),
+            "--chunk-steps",
+            str(args.chunk_steps),
+            "--stages",
+            args.stages,
+            "--eval-rows",
+            str(args.eval_rows),
+            "--mine-limit",
+            str(args.mine_limit),
+            "--max-minutes",
+            str(args.max_minutes),
+            "--max-state-gib",
+            str(args.max_state_gib),
+            "--dataset-repo",
+            args.dataset_repo,
+            "--resume-repo",
+            args.resume_repo,
+            "--push-repo",
+            args.push_repo,
         ]
-        return call([
-            colab, "exec", "-s", session, "-f", str(pathlib.Path(__file__).resolve()),
-            "--detach", "--timeout", "0", "--", *remote,
-        ])
+        return call(
+            [
+                colab,
+                "exec",
+                "-s",
+                session,
+                "-f",
+                str(pathlib.Path(__file__).resolve()),
+                "--detach",
+                "--timeout",
+                "0",
+                "--",
+                *remote,
+            ]
+        )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
