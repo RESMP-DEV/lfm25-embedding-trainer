@@ -439,7 +439,8 @@ def run_l40s(**kwargs: Any) -> dict:
 
 
 @app.function(image=modal_train.image, timeout=30 * 60, volumes=VOLUMES, secrets=HF_SECRETS)
-def selftest() -> str:
+def selftest(repo_ref: str = REPO_REF) -> str:
+    _sync_repo(repo_ref)
     out = _run(["python", "-m", "pytest", "-q", "tests/test_run_plan.py", "tests/test_training.py"])
     tail = "\n".join(out.strip().splitlines()[-20:])
     print(tail, flush=True)
