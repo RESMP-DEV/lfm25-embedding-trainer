@@ -148,6 +148,8 @@ def write_runtime_config(
             "stop_after_steps": stop_after_steps,
         }
     )
+    # TOML has no null; an unset resume path is simply absent.
+    config = {key: value for key, value in config.items() if value is not None}
     target = HARD / "lfm3-embed.runtime.toml"
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, "wb") as handle:
