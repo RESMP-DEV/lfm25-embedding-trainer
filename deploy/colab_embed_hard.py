@@ -106,6 +106,7 @@ def prepare(dataset_repo: str, rows: int) -> dict:
     import colab_lfm3_train as staging
 
     staging.REPO_DIR = REPO
+    staging.DATA_DIR = DATA
     staging._install_dependencies()
     # The editable install is read by new processes through a .pth file; a
     # running kernel only sees it through the path.
