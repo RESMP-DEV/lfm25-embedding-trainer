@@ -105,6 +105,23 @@ runpy.run_module("lfm25_embedding_trainer.cli", run_name="__main__")
 app = modal.App("lfm3-embed-probe", image=modal_train.image)
 
 
+def _prepare() -> None:
+    """Package the base checkpoint the way the run's prepare stage does.
+
+    The packaged directory lives in the container, not on a volume, so every
+    job rebuilds it.
+    """
+    if not (PACKAGED / "modules.json").exists():
+        modal_train._run(
+            [
+                "python", "scripts/package_lfm3_st.py",
+                str(modal_train.BASE_SNAPSHOT), str(PACKAGED),
+                modal_train.EMBEDDING_DIMENSION, "--force",
+            ]
+        )
+    modal_train._disable_kernels(PACKAGED)
+
+
 def _stream(command: list[str], log_path: Path) -> int:
     """Run one command with its output streamed and appended to a log file."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -178,6 +195,7 @@ def probe(repo_ref: str, name: str, steps: int, validate_every: int, checkpoint_
 
     _sync_repo(repo_ref)
     _download_base()
+    _prepare()
     mined = DATA_DIR / MINED_NAME
     validation = DATA_DIR / VALIDATION_NAME
     for path in (mined, validation):
