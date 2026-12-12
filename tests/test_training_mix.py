@@ -15,13 +15,46 @@ from lfm25_embedding_trainer.data import validate_pairs
 from lfm25_embedding_trainer.datasets import (
     NORMALIZERS,
     UnknownNormalizerError,
+    containment_rate,
     normalize_row,
     resolve_normalizer,
+    strip_query_text,
     suggest_normalizer,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "build_training_mix.py"
+
+
+def test_strip_query_text_excises_docstring() -> None:
+    positive = 'def load():\n    """Load the config file from disk."""\n    return open("config")'
+    query = "Load the config file from disk."
+    stripped = strip_query_text(positive, query)
+    assert stripped is not None
+    assert "Load the config file from disk." not in stripped
+    assert 'return open("config")' in stripped
+
+
+def test_strip_query_text_refuses_short_query() -> None:
+    assert strip_query_text("def f():\n    return 1", "return 1") is None
+
+
+def test_strip_query_text_refuses_absent_query() -> None:
+    assert strip_query_text("def f():\n    return 1\n", "totally unrelated text") is None
+
+
+def test_strip_query_text_refuses_too_short_remainder() -> None:
+    positive = '"""Sum two numbers."""\n    return a + b'
+    assert strip_query_text(positive, "Sum two numbers.") is None
+
+
+def test_containment_rate_measures_literal_containment() -> None:
+    pairs = [
+        {"query": "sum two numbers", "positive": "def f(): \"\"\"sum two numbers\"\"\""},
+        {"query": "sum  two\nnumbers", "positive": "def f(): pass"},
+    ]
+    assert containment_rate(pairs) == 0.5
+    assert containment_rate([]) == 0.0
 
 FABLE_ROW: dict[str, Any] = {
     "source": "nemotron-cp-cpp",
@@ -80,7 +113,10 @@ CODESEARCHNET_ROW: dict[str, Any] = {
     "repository": "owner/project",
     "path": "src/thing.py",
     "func_name": "thing",
-    "whole_func_string": "def thing(value):\n    return value + 1\n",
+    "whole_func_string": (
+        'def thing(value):\n    """Add one to the value."""\n'
+        "    return value + 1\n\n\ndef helper(offset):\n    return offset * 2\n"
+    ),
     "language": "python",
     "code": "def thing(value):\n    return value + 1\n",
     "docstring": "Add one to the value.\n\nArgs:\n    value: the number\n",
@@ -91,7 +127,10 @@ CODESEARCHNET_PARQUET_ROW: dict[str, Any] = {
     "repository_name": "owner/project",
     "func_path_in_repository": "src/thing.py",
     "func_name": "thing",
-    "whole_func_string": "def thing(value):\n    return value + 1\n",
+    "whole_func_string": (
+        'def thing(value):\n    """Add one to the value."""\n'
+        "    return value + 1\n\n\ndef helper(offset):\n    return offset * 2\n"
+    ),
     "func_code_string": "def thing(value):\n    return value + 1\n",
     "func_documentation_string": "Add one to the value.",
     "language": "python",

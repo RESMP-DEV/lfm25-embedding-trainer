@@ -28,7 +28,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 Pair = dict[str, Any]
@@ -37,6 +38,10 @@ Normalizer = Callable[[Mapping[str, Any], str], Pair | None]
 MIN_QUERY_CHARS = 4
 MAX_QUERY_CHARS = 20_000
 MAX_POSITIVE_CHARS = 200_000
+MIN_STRIP_QUERY_TOKENS = 3
+MIN_POSITIVE_CHARS = 32
+
+STRIP_DROP_REASONS: Counter[str] = Counter()
 
 _FABLE_CODE_BLOCK = re.compile(r"```[^\n`]*\n(.*?)(?:```|\Z)", re.DOTALL)
 _FABLE_TOOL_CALL = re.compile(
@@ -558,11 +563,60 @@ def _codesearchnet_query(row: Mapping[str, Any]) -> str:
     return docstring.strip()
 
 
+def strip_query_text(positive: str, query: str) -> str | None:
+    """Remove the query text from the positive document, or refuse.
+
+    The match is whitespace tolerant: the non-empty tokens of the query are
+    escaped and joined with ``\\s+``, so a docstring that was re-wrapped or
+    re-indented inside the function still matches. A query with fewer than
+    ``MIN_STRIP_QUERY_TOKENS`` tokens is refused, because such a short needle
+    could delete arbitrary code. A query that is not found is refused, as is a
+    remainder shorter than ``MIN_POSITIVE_CHARS``, because that remainder is
+    too short to stand on its own as a document.
+    """
+    tokens = [token for token in query.split() if token]
+    if len(tokens) < MIN_STRIP_QUERY_TOKENS:
+        STRIP_DROP_REASONS["short_query"] += 1
+        return None
+    pattern = re.compile(r"\s+".join(re.escape(token) for token in tokens))
+    match = pattern.search(positive)
+    if match is None:
+        STRIP_DROP_REASONS["query_not_found"] += 1
+        return None
+    remainder = (positive[: match.start()] + " " + positive[match.end() :]).strip()
+    if len(remainder) < MIN_POSITIVE_CHARS:
+        STRIP_DROP_REASONS["positive_too_short"] += 1
+        return None
+    return remainder
+
+
+def containment_rate(pairs_iterable: Iterable[Mapping[str, Any]]) -> float:
+    """Return the share of pairs whose normalized query is inside its positive.
+
+    Both texts are normalized by collapsing every whitespace run into one
+    space before the substring test, so only real textual containment counts.
+    An empty iterable has a containment rate of ``0.0``. This module never
+    imports torch, so the measurement runs anywhere the trainer does.
+    """
+    total = 0
+    contained = 0
+    for pair in pairs_iterable:
+        total += 1
+        query = " ".join(str(pair.get("query", "")).split())
+        positive = " ".join(str(pair.get("positive", "")).split())
+        if query and query in positive:
+            contained += 1
+    return contained / total if total else 0.0
+
+
 def normalize_codesearchnet(row: Mapping[str, Any], source: str) -> Pair | None:
     """Normalize one CodeSearchNet row into a retrieval pair.
 
     The query is the docstring of the function and the positive document is the
-    function body. The repository groups the functions of one project together.
+    function body with that docstring excised, so the query text is not
+    literally contained in its own positive document. Rows whose stripped body
+    is unusable are dropped and counted in ``STRIP_DROP_REASONS``. The
+    repository groups the functions of one project together.
 
     The parquet shards and the JSONL dumps name the same fields differently, so
     both shapes are read: ``repository_name`` and ``func_path_in_repository``
@@ -578,6 +632,9 @@ def normalize_codesearchnet(row: Mapping[str, Any], source: str) -> Pair | None:
     )
     if not query or not positive:
         return None
+    stripped_positive = strip_query_text(positive, query)
+    if stripped_positive is None:
+        return None
     repository = _identifier(row.get("repository")) or _identifier(row.get("repository_name"))
     path = _text(row.get("path")) or _text(row.get("func_path_in_repository"))
     function = _text(row.get("func_name"))
@@ -586,7 +643,7 @@ def normalize_codesearchnet(row: Mapping[str, Any], source: str) -> Pair | None:
     )
     return make_pair(
         query,
-        positive,
+        stripped_positive,
         source,
         f"codesearchnet:{identifier}",
         query_id=identifier or None,

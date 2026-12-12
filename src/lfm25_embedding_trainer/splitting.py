@@ -34,7 +34,7 @@ from .data import _query_identifier, _stable_id, read_jsonl
 IdentityNode = tuple[str, str, str]
 PARTITIONS: tuple[str, ...] = ("train", "dev", "test")
 DEFAULT_SEED = 0
-SPLIT_RULE_VERSION = 2
+SPLIT_RULE_VERSION = 3
 
 _QUERY_NODE = "query"
 _GROUP_NODE = "document-group"
@@ -232,6 +232,16 @@ def _merge_document_groups(index: _ComponentIndex) -> None:
                     forced_merge=forced[document],
                 )
             )
+    texts_by_identity = defaultdict(set)
+    for document, text in index.document_text.items():
+        text = " ".join(text.split())
+        texts_by_identity[text].add(document)
+    for identities in texts_by_identity.values():
+        if len(identities) > 1:
+            ordered = sorted(identities)
+            primary = (_DOCUMENT_NODE, ordered[0][0], ordered[0][1])
+            for source, document_id in ordered[1:]:
+                index.components.union(primary, (_DOCUMENT_NODE, source, document_id))
 
 
 def _split_key(nodes: Iterable[IdentityNode]) -> bytes:
