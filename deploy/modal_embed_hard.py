@@ -266,8 +266,20 @@ def _run_pipeline(
     )
 
     _stage("download-data", timings)
+    # The data volume caches train/dev/test by file name alone, so a change of
+    # dataset would silently reuse the previous split. A marker holding the
+    # dataset id invalidates the cache, the subsets and the mined negatives.
+    marker = DATA_DIR / ".dataset-source"
+    if not marker.is_file() or marker.read_text() != f"{dataset_repo}\n":
+        for name in modal_train.DATASET_FILES:
+            (DATA_DIR / name).unlink(missing_ok=True)
+        for stale in DATA_DIR.glob("train.subset-*"):
+            stale.unlink()
+        for stale in DATA_DIR.glob("train.mined.*.jsonl"):
+            stale.unlink()
+        marker.write_text(f"{dataset_repo}\n")
+        print(f"[data] cache reset for {dataset_repo}")
     data = _download_dataset(dataset_repo)
-    train_rows = _count_rows(data["train.jsonl"])
     _finish("download-data", timings)
 
     # A full 321,876-row epoch with seven hard negatives per row is over a day
@@ -280,6 +292,8 @@ def _run_pipeline(
             sample_rows(data["train.jsonl"], training_file, train_rows, 42)
         print(f"[data] training subset {training_file}")
     rows = _count_rows(training_file)
+    if train_rows > 0 and rows != train_rows:
+        raise RuntimeError(f"subset {training_file} holds {rows} rows, expected {train_rows}")
 
     _stage("validation-sample", timings)
     validation = DATA_DIR / f"dev-validation-{validation_per_source}.jsonl"
