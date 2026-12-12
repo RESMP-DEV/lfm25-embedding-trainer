@@ -7,8 +7,10 @@ to learn whether the step moved.
 
 Each iteration starts one session, waits for its job, records the step it
 reached, and stops the session. The loop ends when the run prints RUN-DONE at
-the target step. It stops with exit 1 on a session that exits non-zero or does
-not advance the step, so a broken loop cannot spend compute units unnoticed.
+the target step. It stops with exit 1 on a session that does not advance the
+step, so a broken loop cannot spend compute units unnoticed. A session that
+exits non-zero after advancing, which is what a reclaimed runtime does,
+continues the run.
 """
 
 from __future__ import annotations
@@ -138,13 +140,22 @@ def main(argv: list[str] | None = None) -> int:
         if "RUN-DONE" in log and step >= args.until_step:
             print(f"[campaign] run complete at step {step}", flush=True)
             return 0
-        if code not in (0, None) or step <= last:
+        # A runtime that Colab reclaims exits non-zero after training whole
+        # chunks. The step is the evidence, so a session that advanced
+        # continues the run and only one that stood still ends it.
+        if step <= last:
             print(
                 f"[campaign] stopping: the session exited {code} at step {step} "
                 f"after {last}",
                 flush=True,
             )
             return 1
+        if code not in (0, None):
+            print(
+                f"[campaign] session {session} exited {code} but advanced to step "
+                f"{step}; continuing",
+                flush=True,
+            )
         last = step
     return 1
 
