@@ -77,6 +77,32 @@ def evaluate(encoder, pairs, *args, **kwargs):
 
 evaluation.evaluate = evaluate
 
+_original_encode = modeling.EmbeddingEncoder.encode_torch
+
+
+def encode_torch(self, texts, max_length=512, *args, **kwargs):
+    model = self.model
+    longest = max(len(item) for item in texts)
+    print(
+        json.dumps(
+            {
+                "probe": "encode",
+                "n": len(texts),
+                "max_chars": longest,
+                "max_length": max_length,
+                "max_seq_length": model.max_seq_length,
+                "training": bool(model.training),
+                "grad_enabled": torch.is_grad_enabled(),
+                "gradient_checkpointing": getattr(model, "gradient_checkpointing", None),
+            }
+        ),
+        flush=True,
+    )
+    return _original_encode(self, texts, max_length, *args, **kwargs)
+
+
+modeling.EmbeddingEncoder.encode_torch = encode_torch
+
 _original_clip = torch.nn.utils.clip_grad_norm_
 
 
@@ -114,9 +140,12 @@ def _prepare() -> None:
     if not (PACKAGED / "modules.json").exists():
         modal_train._run(
             [
-                "python", "scripts/package_lfm3_st.py",
-                str(modal_train.BASE_SNAPSHOT), str(PACKAGED),
-                modal_train.EMBEDDING_DIMENSION, "--force",
+                "python",
+                "scripts/package_lfm3_st.py",
+                str(modal_train.BASE_SNAPSHOT),
+                str(PACKAGED),
+                modal_train.EMBEDDING_DIMENSION,
+                "--force",
             ]
         )
     modal_train._disable_kernels(PACKAGED)
@@ -226,14 +255,22 @@ def probe(repo_ref: str, name: str, steps: int, validate_every: int, checkpoint_
             str(CONFIG_RUNTIME),
             "--output",
             str(out_dir / "model"),
-            "--validation-pairs",
-            str(validation),
+            *(["--validation-pairs", str(validation)] if validate_every > 0 else []),
         ],
         out_dir / "logs" / "train.log",
     )
     log = (out_dir / "logs" / "train.log").read_text(errors="replace").splitlines()
     memory = [line for line in log if '"probe"' in line]
-    return {"code": code, "memory": memory[-80:], "tail": [line[:200] for line in log[-12:]]}
+    encodes = [line for line in memory if '"probe": "encode"' in line]
+    changing = [
+        line for i, line in enumerate(encodes) if i == 0 or line[30:] != encodes[i - 1][30:]
+    ]
+    return {
+        "code": code,
+        "memory": [line for line in memory if '"probe": "encode"' not in line][-60:],
+        "encode_flag_changes": changing[-24:],
+        "tail": [line[:200] for line in log[-10:]],
+    }
 
 
 @app.local_entrypoint()
