@@ -187,3 +187,11 @@ def test_a_subset_gets_its_own_mined_negatives_file(tmp_path: Path) -> None:
     mine = subset.mine
     assert mine[mine.index("--input") + 1] == "/root/data/train.subset-64000-seed42.jsonl"
     assert subset.expected_steps == 2000  # ceil(64000 / 8 / 4)
+
+
+def test_evaluation_batch_size_is_passed_only_when_it_is_not_the_default() -> None:
+    default = build_plan(64000, 8, 4)
+    larger = build_plan(64000, 8, 4, eval_batch_size=64)
+    assert "--batch-size" not in default.eval_test
+    assert larger.eval_test[larger.eval_test.index("--batch-size") + 1] == "64"
+    assert larger.baseline_dev[larger.baseline_dev.index("--batch-size") + 1] == "64"

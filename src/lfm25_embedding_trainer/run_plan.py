@@ -107,8 +107,9 @@ def sample_rows(source: str | Path, target: str | Path, rows: int, seed: int) ->
     return target
 
 
-def _evaluation_argv(model: str, pairs: str, output: str) -> tuple[str, ...]:
-    return (*EVALUATION_ARGV, "--model", model, "--pairs", pairs, "--output", output)
+def _evaluation_argv(model: str, pairs: str, output: str, batch_size: int = 32) -> tuple[str, ...]:
+    argv = (*EVALUATION_ARGV, "--model", model, "--pairs", pairs, "--output", output)
+    return argv if batch_size == 32 else (*argv, "--batch-size", str(batch_size))
 
 
 def _mine_argv(
@@ -171,6 +172,7 @@ def build_plan(
     data_dir: str | Path = DATA_DIR,
     validation_pairs: str | Path | None = None,
     train_path: str | Path | None = None,
+    eval_batch_size: int = 32,
     config_source: str = CONFIG_SOURCE,
     config_runtime: str | Path = CONFIG_RUNTIME,
 ) -> Plan:
@@ -206,10 +208,16 @@ def build_plan(
     }
     return Plan(
         baseline_dev=_evaluation_argv(
-            packaged_model, baseline_dev_pairs, str(out_dir / "baseline-dev.json")
+            packaged_model,
+            baseline_dev_pairs,
+            str(out_dir / "baseline-dev.json"),
+            eval_batch_size,
         ),
         baseline_test=_evaluation_argv(
-            packaged_model, baseline_test_pairs, str(out_dir / "baseline-test.json")
+            packaged_model,
+            baseline_test_pairs,
+            str(out_dir / "baseline-test.json"),
+            eval_batch_size,
         ),
         mine=_mine_argv(
             train_path=str(training_file),
@@ -232,9 +240,17 @@ def build_plan(
             "--validation-pairs",
             str(validation_path),
         ),
-        eval_dev=_evaluation_argv(str(model_dir), str(dev_path), str(out_dir / "trained-dev.json")),
+        eval_dev=_evaluation_argv(
+            str(model_dir),
+            str(dev_path),
+            str(out_dir / "trained-dev.json"),
+            eval_batch_size,
+        ),
         eval_test=_evaluation_argv(
-            str(model_dir), str(test_path), str(out_dir / "trained-test.json")
+            str(model_dir),
+            str(test_path),
+            str(out_dir / "trained-test.json"),
+            eval_batch_size,
         ),
         expected_steps=expected_steps,
         artifacts={

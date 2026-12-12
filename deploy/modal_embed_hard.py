@@ -218,6 +218,7 @@ def _run_pipeline(
     validate_every_steps: int = 500,
     validation_per_source: int = VALIDATION_PER_SOURCE,
     train_rows: int = 0,
+    eval_batch_size: int = 64,
     eval_rows: int = 0,
     push_repo: str | None = None,
     hf_token: str | None = None,
@@ -308,6 +309,7 @@ def _run_pipeline(
         out_dir=run_dir,
         validation_pairs=validation,
         train_path=training_file,
+        eval_batch_size=eval_batch_size,
     )
 
     _stage("baseline", timings)
@@ -442,6 +444,7 @@ def main(
     validate_every_steps: int = 500,
     validation_per_source: int = VALIDATION_PER_SOURCE,
     train_rows: int = 0,
+    eval_batch_size: int = 64,
     eval_rows: int = 0,
     push_repo: str | None = None,
     smoke: bool = False,
@@ -476,6 +479,7 @@ def main(
         validate_every_steps=validate_every_steps,
         validation_per_source=validation_per_source,
         train_rows=train_rows,
+        eval_batch_size=eval_batch_size,
         eval_rows=eval_rows,
         push_repo=push_repo,
         hf_token=hf_token,
