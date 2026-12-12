@@ -5,6 +5,7 @@ import torch
 
 from lfm25_embedding_trainer.training import (
     TrainConfig,
+    _due,
     _identity_key,
     _load_pairs,
     _multi_positive_loss,
@@ -26,6 +27,32 @@ def test_multi_positive_loss_accepts_duplicate_documents() -> None:
         torch.log_softmax(scores, dim=1).masked_fill(~expected_mask, -torch.inf), dim=1
     ).mean()
     assert torch.allclose(duplicate_aware, expected)
+
+
+def test_due_is_disabled_at_zero_and_never_fires_on_the_final_step() -> None:
+    assert not _due(500, 0, 9868)
+    assert _due(500, 500, 9868)
+    assert not _due(501, 500, 9868)
+    assert not _due(1000, 500, 1000)
+    assert not _due(9868, 500, 9868)
+
+
+def test_train_config_defaults_keep_periodic_actions_off() -> None:
+    config = TrainConfig(
+        model_id="m",
+        model_revision="main",
+        max_length=8,
+        batch_size=2,
+        learning_rate=1e-5,
+        weight_decay=0.0,
+        warmup_ratio=0.0,
+        epochs=1,
+        temperature=0.05,
+        gradient_accumulation_steps=1,
+        seed=42,
+    )
+    assert config.checkpoint_every_steps == 0
+    assert config.validate_every_steps == 0
 
 
 def test_multi_positive_loss_accepts_multiple_documents_for_one_query() -> None:
