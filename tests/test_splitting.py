@@ -95,6 +95,28 @@ def test_split_keeps_query_document_group_component_together(tmp_path: Path) -> 
     assert sorted(counts.values()) == [0, 0, 3]
 
 
+def test_split_keeps_identical_text_documents_in_one_partition(tmp_path: Path) -> None:
+    source = tmp_path / "pairs.jsonl"
+    rows = [
+        {
+            "query": f"query {index}",
+            "query_id": f"query-{index}",
+            "positive": "identical document body",
+            "source": "catalog",
+            "source_id": f"doc-{index}",
+        }
+        for index in range(8)
+    ]
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    output = tmp_path / "splits"
+    counts = split_pairs(source, output, dev_ratio=0.2, test_ratio=0.2)
+    assert sum(counts.values()) == 8
+    for split in ("train", "dev", "test"):
+        contents = (output / f"{split}.jsonl").read_text()
+        present = sum(f'"source_id": "doc-{index}"' in contents for index in range(8))
+        assert present in {0, 8}
+
+
 def test_sample_pairs_is_deterministic_and_stratified(tmp_path: Path) -> None:
     source = tmp_path / "pairs.jsonl"
     rows = [
@@ -157,7 +179,7 @@ def test_split_treats_empty_group_id_as_absent(tmp_path: Path, empty_group: str)
     rows = [
         {
             "query": f"q{index}",
-            "positive": "p",
+                "positive": f"document {index}",
             "source": "catalog",
             "source_id": str(index),
             "group_id": empty_group,
@@ -244,7 +266,7 @@ def test_split_caches_one_split_key_per_component(
     rows = [
         {
             "query": f"q{component}-{index}",
-            "positive": "p",
+                "positive": f"document {component}",
             "source": "catalog",
             "source_id": str(component * rows_per_component + index),
             "group_id": f"group-{component}",
