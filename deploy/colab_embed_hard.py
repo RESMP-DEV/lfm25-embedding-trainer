@@ -105,6 +105,9 @@ def prepare(dataset_repo: str, rows: int) -> dict:
 
     staging.REPO_DIR = REPO
     staging._install_dependencies()
+    # The editable install is read by new processes through a .pth file; a
+    # running kernel only sees it through the path.
+    sys.path.insert(0, str(REPO / "src"))
     login()
     packaged = staging._prepare_base("embed")
     data = staging._download_dataset(dataset_repo)
@@ -249,16 +252,15 @@ def run(args: argparse.Namespace) -> int:
     """The VM side: prepare, baseline, mine, chunked train, evaluate, push."""
     import torch
 
-    from lfm25_embedding_trainer import run_plan
-    from lfm25_embedding_trainer.gpu_profiles import profile_for
-
     stages = parse_stages(args.stages)
+    staged = prepare(args.dataset_repo, args.rows)
+    from lfm25_embedding_trainer import run_plan
+    from lfm25_embedding_trainer.gpu_profiles import PROFILES, profile_for
+
     gpu_name = torch.cuda.get_device_name(0)
     if args.profile == "auto":
         profile = profile_for(gpu_name)
     else:
-        from lfm25_embedding_trainer.gpu_profiles import PROFILES
-
         profile = PROFILES[args.profile]
         native = torch.cuda.is_bf16_supported(including_emulation=False)
         if profile.native_bfloat16 and not native:
@@ -266,7 +268,6 @@ def run(args: argparse.Namespace) -> int:
                 f"{gpu_name} has no native bfloat16; {profile.key} needs it"
             )
     print("GPU", gpu_name, "PROFILE", json.dumps(profile.as_dict()), flush=True)
-    staged = prepare(args.dataset_repo, args.rows)
     plan = run_plan.build_plan(
         args.rows,
         profile.batch_size,
