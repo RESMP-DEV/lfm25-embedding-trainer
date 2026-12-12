@@ -29,14 +29,6 @@ from typing import Any
 
 import modal
 
-from lfm25_embedding_trainer.run_plan import (
-    MINING_REPORT_NAME,
-    RECEIPT_NAME,
-    build_plan,
-    mined_cache_complete,
-    slice_jsonl,
-)
-
 _modal_train_path = Path(__file__).with_name("modal_train.py")
 _spec = importlib.util.spec_from_file_location("lfm25_modal_train", _modal_train_path)
 modal_train = importlib.util.module_from_spec(_spec)
@@ -59,6 +51,8 @@ _disable_kernels = modal_train._disable_kernels
 _push_model = modal_train._push_model
 
 MINED_SMOKE_NAME = "train.mined.smoke.jsonl"
+MINING_REPORT_NAME = "mining-report.json"
+RECEIPT_NAME = "run-receipt.json"
 TRAIN_PROGRESS_NAME = "training_progress.json"
 VALIDATION_PER_SOURCE = 300
 
@@ -161,7 +155,7 @@ def _download_retriever(retriever_repo: str) -> Path:
     return target
 
 
-def _write_mining_report(mined_path: Path, expected_rows: int, limit: int) -> Path:
+def _write_mining_report(mined_path: Path, expected_rows: int, limit: int, out_dir: Path) -> Path:
     stats = _negatives_stats(mined_path)
     report = {
         "output": str(mined_path),
@@ -169,7 +163,7 @@ def _write_mining_report(mined_path: Path, expected_rows: int, limit: int) -> Pa
         "limit": limit,
         **stats,
     }
-    report_path = OUT_DIR / MINING_REPORT_NAME
+    report_path = out_dir / MINING_REPORT_NAME
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     return report_path
 
@@ -246,6 +240,11 @@ def _run_pipeline(
     _disable_kernels(PACKAGED)
     _finish("prepare", timings)
 
+    # run_plan lives in the checked-out branch, so it can only be imported
+    # after _sync_repo; the container's image install predates this module.
+    from lfm25_embedding_trainer.run_plan import build_plan, mined_cache_complete, slice_jsonl
+
+
     _stage("download-data", timings)
     data = _download_dataset(dataset_repo)
     train_rows = _count_rows(data["train.jsonl"])
@@ -300,7 +299,7 @@ def _run_pipeline(
         skipped_mine = False
     _finish("mine", timings)
     if not skipped_mine:
-        _write_mining_report(Path(plan.mined_path), train_rows, mine_limit)
+        _write_mining_report(Path(plan.mined_path), train_rows, mine_limit, run_dir)
 
     _stage("write-config", timings)
     import tomllib
