@@ -29,11 +29,23 @@ from typing import Any
 
 import modal
 
-_modal_train_path = Path(__file__).with_name("modal_train.py")
-_spec = importlib.util.spec_from_file_location("lfm25_modal_train", _modal_train_path)
-modal_train = importlib.util.module_from_spec(_spec)
-assert _spec.loader is not None
-_spec.loader.exec_module(modal_train)
+
+def _load_modal_train() -> Any:
+    """Load ``deploy/modal_train.py`` from the image checkout, or beside this file.
+
+    Modal ships only the entrypoint file into the container, so the sibling is
+    not beside it there; the image bakes a full repository checkout instead.
+    """
+    checkout = Path("/root/repo/deploy/modal_train.py")
+    source = checkout if checkout.is_file() else Path(__file__).with_name("modal_train.py")
+    spec = importlib.util.spec_from_file_location("lfm25_modal_train", source)
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+modal_train = _load_modal_train()
 
 REPO_REF = modal_train.REPO_REF
 REPO_DIR = modal_train.REPO_DIR
