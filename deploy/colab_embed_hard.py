@@ -199,13 +199,23 @@ def resume_point(resume_repo: str) -> tuple[int, str | None]:
     step = int(local_position(checkpoint).get("step", 0))
     if step > 0:
         return step, str(checkpoint)
+    from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
+
     try:
-        progress = json.loads(
-            hf_hub_download(resume_repo, "progress.json", repo_type="model")
-        )
-    except Exception as exc:  # noqa: BLE001 - any failure means no Hub checkpoint
-        print("[resume] no checkpoint on the Hub:", type(exc).__name__, flush=True)
+        progress_path = hf_hub_download(resume_repo, "progress.json", repo_type="model")
+    except (EntryNotFoundError, RepositoryNotFoundError):
+        print("[resume] no checkpoint on the Hub", flush=True)
         return 0, None
+    try:
+        progress = json.loads(pathlib.Path(progress_path).read_text())
+    except ValueError:
+        # A partial or stale read must not restart from step 0, which would
+        # overwrite the Hub checkpoint. Read it again, and fail if it is still
+        # unreadable.
+        forced = hf_hub_download(
+            resume_repo, "progress.json", repo_type="model", force_download=True
+        )
+        progress = json.loads(pathlib.Path(forced).read_text())
     step = int(progress.get("step", 0))
     if step <= 0:
         return 0, None
