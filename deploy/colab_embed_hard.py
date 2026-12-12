@@ -57,6 +57,8 @@ def sh(command: list[object], log_name: str) -> tuple[int, float]:
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            # The plan names scripts relative to the repository.
+            cwd=REPO if REPO.is_dir() else None,
         )
         assert proc.stdout is not None
         for line in proc.stdout:
