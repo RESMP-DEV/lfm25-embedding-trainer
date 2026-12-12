@@ -457,7 +457,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     launch_parser = sub.add_parser("launch", help="start a run from the Mac")
     launch_parser.add_argument("--gpu", default="L4", choices=sorted(("L4", "T4")))
     launch_parser.add_argument("--session", default=None)
-    launch_parser.add_argument("--repo", default=str(pathlib.Path(__file__).resolve().parents[1]))
+    # A cell run through `colab exec -f` has no __file__; the launch half
+    # always runs as a file.
+    here = (
+        pathlib.Path(__file__).resolve().parents[1]
+        if "__file__" in globals()
+        else pathlib.Path.cwd()
+    )
+    launch_parser.add_argument("--repo", default=str(here))
     launch_parser.add_argument("--ref", default=None)
     launch_parser.add_argument("--profile", default="auto", help="profile key, or auto for the GPU")
     shared(launch_parser, with_defaults=True)
