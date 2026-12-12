@@ -217,6 +217,7 @@ def _run_pipeline(
     checkpoint_every_steps: int = 500,
     validate_every_steps: int = 500,
     validation_per_source: int = VALIDATION_PER_SOURCE,
+    train_rows: int = 0,
     eval_rows: int = 0,
     push_repo: str | None = None,
     hf_token: str | None = None,
@@ -254,12 +255,28 @@ def _run_pipeline(
 
     # run_plan lives in the checked-out branch, so it can only be imported
     # after _sync_repo; the container's image install predates this module.
-    from lfm25_embedding_trainer.run_plan import build_plan, mined_cache_complete, slice_jsonl
+    from lfm25_embedding_trainer.run_plan import (
+        build_plan,
+        mined_cache_complete,
+        sample_rows,
+        slice_jsonl,
+    )
 
     _stage("download-data", timings)
     data = _download_dataset(dataset_repo)
     train_rows = _count_rows(data["train.jsonl"])
     _finish("download-data", timings)
+
+    # A full 321,876-row epoch with seven hard negatives per row is over a day
+    # on one GPU, so a bounded run trains on a seeded uniform sample and is
+    # still evaluated on the complete dev and test splits.
+    training_file = data["train.jsonl"]
+    if train_rows > 0:
+        training_file = DATA_DIR / f"train.subset-{train_rows}-seed42.jsonl"
+        if not training_file.is_file():
+            sample_rows(data["train.jsonl"], training_file, train_rows, 42)
+        print(f"[data] training subset {training_file}")
+    rows = _count_rows(training_file)
 
     _stage("validation-sample", timings)
     validation = DATA_DIR / f"dev-validation-{validation_per_source}.jsonl"
@@ -278,7 +295,7 @@ def _run_pipeline(
     _finish("validation-sample", timings)
 
     plan = build_plan(
-        train_rows,
+        rows,
         batch_size,
         gradient_accumulation_steps,
         eval_rows=eval_rows,
@@ -290,6 +307,7 @@ def _run_pipeline(
         packaged_model=str(PACKAGED),
         out_dir=run_dir,
         validation_pairs=validation,
+        train_path=training_file,
     )
 
     _stage("baseline", timings)
@@ -301,8 +319,8 @@ def _run_pipeline(
     _finish("baseline", timings)
 
     _stage("mine", timings)
-    if mine_limit == 0 and mined_cache_complete(Path(plan.mined_full_path), train_rows):
-        print(f"[mine] cached full file {plan.mined_full_path} covers {train_rows} rows, skipping")
+    if mine_limit == 0 and mined_cache_complete(Path(plan.mined_path), rows):
+        print(f"[mine] cached file {plan.mined_path} covers {rows} rows, skipping")
         skipped_mine = True
     else:
         _download_retriever(retriever_repo)
@@ -310,7 +328,7 @@ def _run_pipeline(
         skipped_mine = False
     _finish("mine", timings)
     if not skipped_mine:
-        _write_mining_report(Path(plan.mined_path), train_rows, mine_limit, run_dir)
+        _write_mining_report(Path(plan.mined_path), rows, mine_limit, run_dir)
 
     _stage("write-config", timings)
     import tomllib
@@ -423,6 +441,7 @@ def main(
     checkpoint_every_steps: int = 500,
     validate_every_steps: int = 500,
     validation_per_source: int = VALIDATION_PER_SOURCE,
+    train_rows: int = 0,
     eval_rows: int = 0,
     push_repo: str | None = None,
     smoke: bool = False,
@@ -456,6 +475,7 @@ def main(
         checkpoint_every_steps=checkpoint_every_steps,
         validate_every_steps=validate_every_steps,
         validation_per_source=validation_per_source,
+        train_rows=train_rows,
         eval_rows=eval_rows,
         push_repo=push_repo,
         hf_token=hf_token,

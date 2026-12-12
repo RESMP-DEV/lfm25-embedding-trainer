@@ -9,6 +9,7 @@ explicit slice helper.
 from __future__ import annotations
 
 import math
+import random
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -71,6 +72,38 @@ def slice_jsonl(source: str | Path, target: str | Path, rows: int) -> Path:
                 continue
             dst.write(line)
             written += 1
+    return target
+
+
+def sample_rows(source: str | Path, target: str | Path, rows: int, seed: int) -> Path:
+    """Write a seeded uniform sample of ``rows`` non-empty lines to ``target``.
+
+    Reservoir sampling keeps the natural source mix of the file, unlike a
+    head slice or an equal-per-source draw, and the selected lines are written
+    back in file order so the result depends only on the seed.
+    """
+    if rows <= 0:
+        raise ValueError("rows must be positive")
+    source = Path(source)
+    target = Path(target)
+    rng = random.Random(seed)
+    reservoir: list[tuple[int, str]] = []
+    seen = 0
+    with source.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            seen += 1
+            if len(reservoir) < rows:
+                reservoir.append((seen, line))
+            else:
+                index = rng.randrange(seen)
+                if index < rows:
+                    reservoir[index] = (seen, line)
+    if seen < rows:
+        raise ValueError(f"asked for {rows} rows from a file of {seen}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("".join(line for _, line in sorted(reservoir)), encoding="utf-8")
     return target
 
 
@@ -137,6 +170,7 @@ def build_plan(
     out_dir: str | Path = OUT_DIR,
     data_dir: str | Path = DATA_DIR,
     validation_pairs: str | Path | None = None,
+    train_path: str | Path | None = None,
     config_source: str = CONFIG_SOURCE,
     config_runtime: str | Path = CONFIG_RUNTIME,
 ) -> Plan:
@@ -147,6 +181,10 @@ def build_plan(
     if expected_steps <= 0:
         expected_steps = epoch_steps(rows, batch_size, gradient_accumulation_steps)
     mined_path = data_dir / (MINED_SMOKE_NAME if mine_limit > 0 else MINED_FULL_NAME)
+    training_file = Path(train_path) if train_path else data_dir / "train.jsonl"
+    if mine_limit == 0 and training_file != data_dir / "train.jsonl":
+        # A subset has its own negatives; never reuse the full-set cache for it.
+        mined_path = data_dir / f"train.mined.{rows}r.jsonl"
     model_dir = out_dir / "model"
     dev_path = data_dir / "dev.jsonl"
     test_path = data_dir / "test.jsonl"
@@ -174,7 +212,7 @@ def build_plan(
             packaged_model, baseline_test_pairs, str(out_dir / "baseline-test.json")
         ),
         mine=_mine_argv(
-            train_path=str(data_dir / "train.jsonl"),
+            train_path=str(training_file),
             mined_path=str(mined_path),
             retriever_path=str(data_dir / "retriever"),
             dev_path=str(dev_path),
@@ -218,6 +256,7 @@ def build_plan(
         mine_limit=mine_limit,
         expected_train_rows=rows,
         validation_pairs=str(validation_path),
+        train_path=str(training_file),
     )
 
 
@@ -244,6 +283,7 @@ class Plan:
     mine_limit: int = 0
     expected_train_rows: int = 0
     validation_pairs: str = ""
+    train_path: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         """JSON-safe view of the plan for the run receipt."""
@@ -267,4 +307,5 @@ class Plan:
             "mine_limit": self.mine_limit,
             "expected_train_rows": self.expected_train_rows,
             "validation_pairs": self.validation_pairs,
+            "train_path": self.train_path,
         }

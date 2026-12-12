@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from lfm25_embedding_trainer.run_plan import (
     MINED_FULL_NAME,
     build_plan,
     epoch_steps,
     is_due,
     mined_cache_complete,
+    sample_rows,
     slice_jsonl,
 )
 
@@ -151,3 +154,36 @@ def test_build_plan_validates_on_the_given_file_and_counts_a_full_epoch() -> Non
     assert argv[argv.index("--validation-pairs") + 1] == "/root/data/dev-validation.jsonl"
     assert plan.validation_pairs == "/root/data/dev-validation.jsonl"
     json.dumps(plan.as_dict())  # the plan must stay receipt-safe
+
+
+def test_sample_rows_is_seeded_uniform_and_preserves_file_order(tmp_path: Path) -> None:
+    source = tmp_path / "in.jsonl"
+    source.write_text("".join(f'{{"n": {i}}}\n' for i in range(50)))
+    first = sample_rows(source, tmp_path / "a.jsonl", 10, 42)
+    second = sample_rows(source, tmp_path / "b.jsonl", 10, 42)
+    other = sample_rows(source, tmp_path / "c.jsonl", 10, 7)
+    picked_a = [json.loads(line)["n"] for line in first.read_text().splitlines()]
+    picked_b = [json.loads(line)["n"] for line in second.read_text().splitlines()]
+    picked_c = [json.loads(line)["n"] for line in other.read_text().splitlines()]
+    assert picked_a == picked_b, "the same seed must give the same sample"
+    assert picked_a != picked_c, "a different seed must give a different sample"
+    assert picked_a == sorted(picked_a), "file order is preserved"
+    assert len(set(picked_a)) == 10
+    with pytest.raises(ValueError):
+        sample_rows(source, tmp_path / "d.jsonl", 51, 42)
+
+
+def test_a_subset_gets_its_own_mined_negatives_file(tmp_path: Path) -> None:
+    full = build_plan(315788, 8, 4, out_dir=tmp_path)
+    subset = build_plan(
+        64000,
+        8,
+        4,
+        out_dir=tmp_path,
+        train_path="/root/data/train.subset-64000-seed42.jsonl",
+    )
+    assert full.mined_path.endswith(MINED_FULL_NAME)
+    assert subset.mined_path.endswith("train.mined.64000r.jsonl")
+    mine = subset.mine
+    assert mine[mine.index("--input") + 1] == "/root/data/train.subset-64000-seed42.jsonl"
+    assert subset.expected_steps == 2000  # ceil(64000 / 8 / 4)
