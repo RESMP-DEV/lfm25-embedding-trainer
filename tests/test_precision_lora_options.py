@@ -15,9 +15,17 @@ from lfm25_embedding_trainer import modeling, training
 
 def config(**overrides):
     base = dict(
-        model_id="m", model_revision="main", max_length=512, batch_size=1,
-        learning_rate=1e-4, weight_decay=0.0, warmup_ratio=0.0, epochs=1,
-        temperature=0.05, gradient_accumulation_steps=1, seed=1,
+        model_id="m",
+        model_revision="main",
+        max_length=512,
+        batch_size=1,
+        learning_rate=1e-4,
+        weight_decay=0.0,
+        warmup_ratio=0.0,
+        epochs=1,
+        temperature=0.05,
+        gradient_accumulation_steps=1,
+        seed=1,
     )
     return training.TrainConfig(**{**base, **overrides})
 
@@ -85,7 +93,11 @@ def test_no_conv_freezes_only_the_conv_blocks():
 
 def test_the_negative_cap_keeps_the_first_n_per_row(tmp_path: pathlib.Path):
     row = {
-        "source": "s", "source_id": "d1", "query_id": "q1", "query": "q", "positive": {"text": "p"},
+        "source": "s",
+        "source_id": "d1",
+        "query_id": "q1",
+        "query": "q",
+        "positive": {"text": "p"},
         "negatives": [{"source": "s", "source_id": f"n{i}", "text": f"n{i}"} for i in range(7)],
     }
     path = tmp_path / "pairs.jsonl"
@@ -99,3 +111,28 @@ def test_an_adapter_model_cannot_be_saved_unmerged():
     encoder.model = [SimpleNamespace(auto_model=type("PeftModel", (), {})())]
     with pytest.raises(ValueError, match="merge_lora"):
         encoder.save(pathlib.Path("unused"))
+
+
+def _arm_module():
+    import importlib.util
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "deploy" / "colab_sweep_arm.py"
+    spec = importlib.util.spec_from_file_location("colab_sweep_arm", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_sweep_arm_collects_its_validation_records_in_order():
+    module = _arm_module()
+    stdout = "\n".join(
+        [
+            '{"step": 50, "train/loss": 1.0}',
+            '{"validation_at_step": 50, "validation/mrr": 0.41}',
+            "not json at all",
+            '{"validation_at_step": 100, "validation/mrr": 0.55}',
+        ]
+    )
+    history = module.validation_history(stdout)
+    assert [row["validation_at_step"] for row in history] == [50, 100]
+    assert [row["validation/mrr"] for row in history] == [0.41, 0.55]

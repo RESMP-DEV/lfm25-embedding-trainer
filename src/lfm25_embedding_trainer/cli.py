@@ -110,6 +110,7 @@ def train(
     wandb_project: str = typer.Option("lfm25-embedding-trainer"),
     wandb_entity: str | None = None,
     wandb_run_name: str | None = None,
+    wandb_group: str | None = typer.Option(None, help="Group runs of one sweep together"),
 ) -> None:
     """Fine-tune LFM2.5 Embedding with symmetric multi-positive InfoNCE."""
     if wandb_mode not in {"disabled", "offline", "online"}:
@@ -124,6 +125,7 @@ def train(
             project=wandb_project,
             entity=wandb_entity,
             run_name=wandb_run_name,
+            group=wandb_group,
         ),
         validation_pairs,
     )
