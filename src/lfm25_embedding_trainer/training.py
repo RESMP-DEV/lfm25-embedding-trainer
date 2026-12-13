@@ -16,7 +16,10 @@ import numpy as np
 
 from .data import _query_identifier
 from .modeling import (
+    TRAINABLE_MODULES,
     EmbeddingEncoder,
+    apply_trainable_modules,
+    convert_to_float8,
     enforce_precision_dtypes,
     resolve_device,
     resolve_load_dtype,
@@ -44,8 +47,17 @@ class TrainConfig:
     seed: int
     max_steps: int | None = None
     log_every_steps: int = 10
-    precision: Literal["fp32", "fp16", "bf16"] = "fp32"
+    precision: Literal["fp32", "fp16", "bf16", "bf16_mixed", "fp8"] = "fp32"
     fp16_initial_scale: float = 128.0
+    # Which parameters train. ``no_conv`` freezes the conv blocks.
+    train_modules: Literal["all", "no_conv"] = "all"
+    # LoRA adapters on every projection; 0 trains the full model.
+    lora_r: int = 0
+    # 0 means 2 * lora_r, the invariant this repository measured on LFM3.
+    lora_alpha: int = 0
+    lora_dropout: float = 0.05
+    # Cap on the mined hard negatives used per row; 0 keeps them all.
+    max_negatives: int = 0
     model_type: Literal["embed", "rerank"] = "embed"
     teacher_kl_weight: float = 0.0
     teacher_model_id: str | None = None
@@ -71,6 +83,17 @@ class TrainConfig:
                 f"unknown optimizer {self.optimizer!r}; "
                 f"supported optimizers: {', '.join(SUPPORTED_OPTIMIZERS)}"
             )
+        if self.train_modules not in TRAINABLE_MODULES:
+            raise ValueError(
+                f"unknown train_modules {self.train_modules!r}; "
+                f"supported: {', '.join(TRAINABLE_MODULES)}"
+            )
+        if self.max_negatives < 0:
+            raise ValueError("max_negatives must be zero or positive")
+        if self.lora_r < 0 or (self.lora_r == 0 and self.lora_alpha):
+            raise ValueError("lora_alpha is only meaningful with a positive lora_r")
+        if self.lora_r and not self.lora_alpha:
+            self.lora_alpha = 2 * self.lora_r
 
     @classmethod
     def load(cls, path: Path) -> TrainConfig:
@@ -228,7 +251,7 @@ def _negative_document_key(source: object, source_id: object, index: int) -> str
     )
 
 
-def _load_pairs(path: Path) -> list[PairRecord]:
+def _load_pairs(path: Path, max_negatives: int = 0) -> list[PairRecord]:
     pairs = []
     with path.open(encoding="utf-8") as handle:
         for line in handle:
@@ -236,6 +259,8 @@ def _load_pairs(path: Path) -> list[PairRecord]:
             query_key = _identity_key(row["source"], _query_identifier(row))
             document_key = _identity_key(row["source"], row["source_id"])
             negatives = read_negative_references(row)
+            if max_negatives:
+                negatives = negatives[:max_negatives]
             pairs.append((row["query"], row["positive"], query_key, document_key, negatives))
     if not pairs:
         raise ValueError("training pair file is empty")
@@ -606,7 +631,7 @@ def train(
     random.seed(config.seed)
     np.random.seed(config.seed)
     torch.manual_seed(config.seed)
-    pairs = _load_pairs(pairs_path)
+    pairs = _load_pairs(pairs_path, config.max_negatives)
     relevance_by_query = _relevance_by_query(pairs)
 
     def _epoch_loader(epoch: int) -> Any:
@@ -642,17 +667,47 @@ def train(
         resolved_device,
         load_dtype=load_dtype,
     )
-    if config.precision in {"fp16", "bf16"} and encoder.device_type != "cuda":
-        raise ValueError("fp16 and bf16 training require a CUDA or ROCm device")
-    if config.precision == "bf16":
+    autocast_precisions = {"fp16", "bf16", "bf16_mixed"}
+    if config.precision in autocast_precisions | {"fp8"} and encoder.device_type != "cuda":
+        raise ValueError("fp16, bf16, bf16_mixed and fp8 training require a CUDA or ROCm device")
+    if config.precision in {"bf16", "bf16_mixed"}:
         with torch.cuda.device(encoder.device):
             bf16_supported = torch.cuda.is_bf16_supported()
         if not bf16_supported:
             raise ValueError("bf16 is not supported by this device; use fp16 or fp32")
+    if config.precision == "fp8":
+        converted = convert_to_float8(encoder.model)
+        print(json.dumps({"fp8_linear_layers_converted": converted}), flush=True)
     # A checkpoint that is not fp16 produces gradients the fp16 GradScaler
     # cannot unscale, so name the dtype and the fix here instead of letting
     # torch fail inside the optimizer step.
     enforce_precision_dtypes(config, encoder.model.parameters(), expected_dtype=torch.float16)
+    lora_parameters: dict[str, Any] = {}
+    if config.lora_r:
+        lora_trainable, lora_total = encoder.attach_lora(
+            config.lora_r, config.lora_alpha, config.lora_dropout
+        )
+        lora_parameters = {
+            "lora_r": config.lora_r,
+            "lora_alpha": config.lora_alpha,
+            "lora_trainable_parameters": lora_trainable,
+            "lora_total_parameters": lora_total,
+        }
+    frozen = apply_trainable_modules(encoder.model, config.train_modules)
+    trainable = [parameter for parameter in encoder.model.parameters() if parameter.requires_grad]
+    print(
+        json.dumps(
+            {
+                "train_modules": config.train_modules,
+                "frozen_parameters": frozen,
+                "trainable_parameters": sum(parameter.numel() for parameter in trainable),
+                "max_negatives": config.max_negatives,
+                "pairs_negatives": sorted({len(record[4]) for record in pairs})[:8],
+                **lora_parameters,
+            }
+        ),
+        flush=True,
+    )
     if encoder.device_type == "cuda":
         torch.set_float32_matmul_precision("high")
         torch.cuda.reset_peak_memory_stats(encoder.device)
@@ -676,7 +731,7 @@ def train(
     fused_optimizer = encoder.accelerator == "cuda"
     optimizer = build_optimizer(
         config,
-        encoder.model.parameters(),
+        trainable,
         fused_allowed=fused_optimizer,
     )
     scaler = torch.amp.GradScaler(
@@ -796,7 +851,7 @@ def train(
                 with torch.autocast(
                     device_type=encoder.device_type,
                     dtype=amp_dtype,
-                    enabled=config.precision in {"fp16", "bf16"},
+                    enabled=config.precision in autocast_precisions,
                 ):
                     query_embeddings = encoder.encode_torch(
                         queries, config.max_length, prompt_name="query"
@@ -979,6 +1034,8 @@ def train(
     finally:
         if run is not None:
             run.finish()
+    if config.lora_r:
+        encoder.merge_lora()
     encoder.save(output_dir)
     finished_at = datetime.now(UTC)
     receipt = {

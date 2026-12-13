@@ -327,11 +327,95 @@ def resolve_load_dtype(config: Any, device_type: str, torch_module: Any) -> Any 
     run has to load the weights in fp16: the fp16 GradScaler cannot unscale
     bf16 gradients. Every other precision keeps the checkpoint's native dtype.
     """
+    # bf16_mixed keeps fp32 master weights and casts inside autocast.
+    if getattr(config, "precision", None) == "bf16_mixed":
+        return torch_module.float32 if device_type == "cuda" else None
     if getattr(config, "precision", None) != "fp16":
         return None
     if device_type != "cuda":
         return None
     return torch_module.float16
+
+
+TRAINABLE_MODULES: tuple[str, ...] = ("all", "no_conv")
+
+
+def apply_trainable_modules(model: Any, train_modules: str) -> int:
+    """Freeze the parameters a training arm leaves alone, and count them.
+
+    ``no_conv`` freezes the conv blocks, 12.6 percent of the LFM3 parameters,
+    almost none of which is the depthwise kernel. Frozen parameters get no
+    gradient and no optimizer state.
+    """
+    if train_modules not in TRAINABLE_MODULES:
+        raise ValueError(
+            f"unknown train_modules {train_modules!r}; supported: {', '.join(TRAINABLE_MODULES)}"
+        )
+    frozen = 0
+    if train_modules == "no_conv":
+        for name, parameter in model.named_parameters():
+            if ".conv." in name:
+                parameter.requires_grad_(False)
+                frozen += 1
+    return frozen
+
+
+LORA_TARGETS: tuple[str, ...] = (
+    "q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "out_proj",
+    "w1", "w2", "w3", "gate_proj", "up_proj", "down_proj",
+)
+
+
+def apply_lora(transformer: Any, rank: int, alpha: int, dropout: float) -> tuple[Any, int, int]:
+    """Wrap a transformer with LoRA adapters on every projection it has.
+
+    Returns the wrapped model and its trainable and total parameter counts.
+    The target names are the ones this repository already measured on LFM3.
+    """
+    try:
+        from peft import LoraConfig, get_peft_model
+    except ImportError as exc:  # pragma: no cover - depends on the runtime
+        raise RuntimeError("lora_r needs the peft package on the runtime") from exc
+    targets = sorted(
+        {
+            name.rsplit(".", 1)[-1]
+            for name, module in transformer.named_modules()
+            if type(module).__name__ == "Linear" and name.rsplit(".", 1)[-1] in LORA_TARGETS
+        }
+    )
+    if not targets:
+        raise RuntimeError(f"no LoRA target module found; looked for {LORA_TARGETS}")
+    wrapped = get_peft_model(
+        transformer,
+        LoraConfig(
+            r=rank,
+            lora_alpha=alpha,
+            lora_dropout=dropout,
+            target_modules=targets,
+            bias="none",
+        ),
+    )
+    trainable = sum(p.numel() for p in wrapped.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in wrapped.parameters())
+    return wrapped, trainable, total
+
+
+def convert_to_float8(model: Any) -> int:
+    """Swap the linear layers for torchao float8 training layers.
+
+    Returns the number of layers converted. Whether the device can run them is
+    for the first step to prove: the L4 is Ada and has FP8 tensor cores.
+    """
+    try:
+        from torchao.float8 import swap_linear_with_float8_linear
+    except ImportError as exc:  # pragma: no cover - depends on the runtime
+        raise RuntimeError(
+            "precision fp8 needs the torchao package on the runtime; install it or use bf16"
+        ) from exc
+    before = sum(1 for module in model.modules() if type(module).__name__ == "Linear")
+    swap_linear_with_float8_linear(model, enable_e4m3=True, enable_e5m2=False)
+    after = sum(1 for module in model.modules() if type(module).__name__ == "Linear")
+    return before - after
 
 
 def _dtype_matches(dtype: Any, expected: Any) -> bool:
@@ -493,8 +577,28 @@ class EmbeddingEncoder:
                 .numpy()
             )
 
+    def attach_lora(self, rank: int, alpha: int, dropout: float) -> tuple[int, int]:
+        """Put LoRA adapters on the transformer and return (trainable, total)."""
+        wrapped, trainable, total = apply_lora(self.model[0].auto_model, rank, alpha, dropout)
+        self.model[0].auto_model = wrapped
+        return trainable, total
+
+    def merge_lora(self) -> None:
+        """Fold the adapters into the base weights so the model saves plain."""
+        module = self.model[0].auto_model
+        if type(module).__name__ != "PeftModel":
+            raise ValueError("merge_lora called on a model without LoRA adapters")
+        self.model[0].auto_model = module.merge_and_unload()
+
     def save(self, directory: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
+        if type(self.model[0].auto_model).__name__ == "PeftModel":
+            # This trainer cannot resume an adapter checkpoint, and shipping
+            # the wrapper's class as remote code would produce a broken model.
+            raise ValueError(
+                "a LoRA model must be merged with merge_lora() before it is saved; "
+                "mid-run checkpoints are not supported for LoRA arms"
+            )
         # Training may deliberately truncate batches below the architecture limit.
         # Do not persist that transient value as the checkpoint's maximum length.
         self.model.max_seq_length = self.maximum_length
