@@ -76,5 +76,7 @@ def test_the_campaign_takes_the_larger_of_log_and_hub_step():
     module = campaign()
     import inspect
 
-    assert "hub_step(args.resume_repo)" in inspect.getsource(module.main)
-    assert "max(reached_step(log), from_hub)" in inspect.getsource(module.main)
+    # The loop lives in legacy_main now; a run delegates to colab-run by default.
+    source = inspect.getsource(module.legacy_main)
+    assert "hub_step(args.resume_repo)" in source
+    assert "max(reached_step(log), from_hub)" in source
