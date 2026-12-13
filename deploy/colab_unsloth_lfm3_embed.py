@@ -202,6 +202,7 @@ def training_arguments(
     lr,
     validate_every,
     prompts,
+    load_best: bool,
 ):
     from sentence_transformers import SentenceTransformerTrainingArguments
     from sentence_transformers.training_args import BatchSamplers
@@ -227,7 +228,9 @@ def training_arguments(
         save_strategy="steps",
         save_steps=validate_every,
         save_total_limit=2,
-        load_best_model_at_end=True,
+        # Plain sentence-transformers saves a checkpoint without the adapter
+        # tensors and then fails to load it. Unsloth patches that save and load.
+        load_best_model_at_end=load_best,
         metric_for_best_model="eval_mrr",
         greater_is_better=True,
         report_to=["wandb"],
@@ -448,7 +451,15 @@ def stage_datasets(args, out: pathlib.Path):
     return train, evaluation, validation
 
 
-def train(model, args, out: pathlib.Path, train_set, evaluation_set, validation: pathlib.Path):
+def train(
+    model,
+    args,
+    out: pathlib.Path,
+    train_set,
+    evaluation_set,
+    validation: pathlib.Path,
+    backend: str,
+):
     import torch
     from sentence_transformers import SentenceTransformerTrainer, losses
     from transformers import EarlyStoppingCallback
@@ -470,6 +481,7 @@ def train(model, args, out: pathlib.Path, train_set, evaluation_set, validation:
         lr=args.lr,
         validate_every=args.validate_every,
         prompts=prompt_map(args.max_negatives),
+        load_best=backend == "unsloth",
     )
     trainer = SentenceTransformerTrainer(
         model=model,
@@ -677,7 +689,7 @@ def main(argv=None) -> int:
         result["lora_r"] = args.lora_r
         result["backend"] = backend
         train_set, evaluation_set, validation = stage_datasets(args, out)
-        result.update(train(model, args, out, train_set, evaluation_set, validation))
+        result.update(train(model, args, out, train_set, evaluation_set, validation, backend))
         result["rc"] = 0
     except Exception as error:
         result["error"] = f"{type(error).__name__}: {error}"
