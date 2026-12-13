@@ -1,16 +1,25 @@
-"""Run one resumable Colab training run across as many sessions as it takes.
+"""Declare one resumable Colab training run, and hand it to colab-run.
 
-Needs: `colab` on PATH and a Hub token, because every session resumes from and
-pushes its checkpoint to the resume repo. Replaces: relaunching
-`colab_embed_hard.py launch` by hand after every runtime, and reading each log
-to learn whether the step moved.
+This script says what to run. `colab-run` (RESMP-DEV/colab-capacity) owns how:
+allocation and refused runtimes, upload, detached start, waiting, reading the
+progress counter, relaunch, stop and the journal. The entry arguments come from
+the driver's own `remote_command`, so a declared run and a launched one are the
+same run.
 
-Each iteration starts one session, waits for its job, records the step it
-reached, and stops the session. The loop ends when the run prints RUN-DONE at
-the target step. It stops with exit 1 on a session that does not advance the
-step, so a broken loop cannot spend compute units unnoticed. A session that
-exits non-zero after advancing, which is what a reclaimed runtime does,
-continues the run.
+    python3 colab_embed_campaign.py --until-step 4000 --rows 128000 \
+        --ref <commit> --dataset-repo <repo> --resume-repo <repo> --push-repo <repo> \
+        --print-spec          # the declaration, as colab-run TOML
+    # the same arguments, without --print-spec, run it through colab-run
+
+It needs `colab` and `colab-run` on PATH and a Hub token, because every session
+resumes from and pushes its checkpoint to the resume repo.
+
+The commit and dataset are pinned once, at start, when they are not given:
+otherwise every session would train whatever the checkout is at by then and
+the driver's default dataset, while resuming a checkpoint trained on another.
+
+This script's own loop is kept behind --legacy-loop while runs move over, and
+is being retired. There is meant to be one loop.
 """
 
 from __future__ import annotations
@@ -20,10 +29,12 @@ import json
 import pathlib
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import types
 
 DRIVER = pathlib.Path(__file__).resolve().parent / "colab_embed_hard.py"
 JOBS = pathlib.Path.home() / ".cache" / "colab-cli-jobs"
@@ -135,13 +146,7 @@ def head_ref() -> str:
 def driver_default(name: str):
     """A default from the driver, so a relaunch passes it instead of relying
     on the driver's file being unchanged."""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("colab_embed_driver", DRIVER)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return getattr(module, name)
+    return getattr(load_driver(), name)
 
 
 def launch_command(args: argparse.Namespace, session: str) -> list[str]:
@@ -284,7 +289,87 @@ def run(argv: list[str]) -> int:
     return subprocess.call(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+RUNNER = "colab-run"
+ARCHIVE_ON_VM = "embed-hard/repo.tar.gz"
+
+
+def load_driver():
+    """The driver as a module, for the one definition of the run's arguments."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("colab_embed_driver", DRIVER)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def toml_string(value) -> str:
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def spec_text(args: argparse.Namespace) -> str:
+    """The run as a colab-run spec.
+
+    The entry arguments come from the driver's own ``remote_command``, the
+    same function its launch half calls, so a declared run and a launched
+    one cannot drift apart.
+    """
+    driver = load_driver()
+    defaults = driver.parse_args(["launch", "--train-steps", "1"])
+
+    def keep(value, fallback):
+        return fallback if value is None else value
+
+    values = types.SimpleNamespace(
+        ref=args.ref,
+        profile=keep(args.profile, defaults.profile),
+        rows=args.rows,
+        train_steps=args.until_step,
+        chunk_steps=args.chunk_steps,
+        stages="train,eval",
+        eval_rows=args.eval_rows,
+        mine_limit=keep(args.mine_limit, defaults.mine_limit),
+        max_minutes=args.max_minutes,
+        max_state_gib=keep(args.max_state_gib, defaults.max_state_gib),
+        dataset_repo=args.dataset_repo,
+        resume_repo=args.resume_repo,
+        push_repo=args.push_repo,
+    )
+    remote = driver.remote_command(values)
+    token = pathlib.Path.home() / ".cache" / "huggingface" / "token"
+    lines = [
+        "schema = 1",
+        f"name = {toml_string(args.session_prefix)}",
+        f"accelerator = {toml_string(args.gpu)}",
+        "",
+        "[source]",
+        f"repo = {toml_string(DRIVER.parents[1])}",
+        f"ref = {toml_string(values.ref)}",
+        f"upload_as = {toml_string(ARCHIVE_ON_VM)}",
+        "",
+    ]
+    # The driver's launch uploads the token only when there is one.
+    if token.is_file():
+        lines += ["[[upload]]", f"from = {toml_string(token)}", 'to = "embed-hard/hf_token"', ""]
+    lines += [
+        "[entry]",
+        f"script = {toml_string(DRIVER)}",
+        "args = [",
+        *[f"    {toml_string(argument)}," for argument in remote],
+        "]",
+        "",
+        "[progress]",
+        f"repo = {toml_string(args.resume_repo)}",
+        'file = "progress.json"',
+        'key = "step"',
+        f"target = {args.until_step}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--until-step", type=int, required=True)
     parser.add_argument("--rows", type=int, required=True)
@@ -302,17 +387,55 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile")
     parser.add_argument("--max-state-gib", type=float)
     parser.add_argument("--mine-limit", type=int)
+    parser.add_argument(
+        "--print-spec", action="store_true", help="print the colab-run spec and exit"
+    )
+    parser.add_argument(
+        "--legacy-loop",
+        action="store_true",
+        help="use this script's own loop instead of colab-run; being retired",
+    )
     args = parser.parse_args(argv)
     # Pin what a relaunch must repeat. Left unset, every session would train
     # whatever the checkout is at by then and the driver's default dataset,
     # while resuming a checkpoint that was trained on another one.
     args.ref = args.ref or head_ref()
     args.dataset_repo = args.dataset_repo or driver_default("DEFAULT_DATASET_REPO")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     print(
         f"[campaign] pinned commit {args.ref[:12]} and dataset {args.dataset_repo}",
         flush=True,
     )
+    if args.print_spec:
+        print(spec_text(args), end="")
+        return 0
+    if args.legacy_loop:
+        return legacy_main(args)
+    # One loop for every Colab run: the runner owns allocate, upload, start,
+    # wait, progress, relaunch and stop. This script only says what to run.
+    runner = shutil.which(RUNNER)
+    if runner is None:
+        print(
+            f"{RUNNER} is not on PATH. This campaign delegates to it; it is the "
+            "colab-run command of RESMP-DEV/colab-capacity. Pass --print-spec to "
+            "see the declaration, or --legacy-loop for this script's old loop.",
+            file=sys.stderr,
+        )
+        return 3
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / f"{args.session_prefix}.toml"
+        path.write_text(spec_text(args))
+        print(f"[campaign] delegating to {RUNNER} ({path.name})", flush=True)
+        return subprocess.call(
+            [runner, "run", str(path), "--poll", str(args.poll_seconds)], check=False
+        )
 
+
+def legacy_main(args: argparse.Namespace) -> int:
     last = -1
     iteration = 0
     refusals = 0

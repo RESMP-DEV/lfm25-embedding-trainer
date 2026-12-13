@@ -698,6 +698,43 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
+def remote_command(args: argparse.Namespace) -> list[str]:
+    """What the launch half passes to ``run`` on the VM.
+
+    One definition, so a run that is launched by hand and a run that is
+    declared as a colab-run spec cannot drift apart.
+    """
+    return [
+        "run",
+        "--ref",
+        args.ref,
+        "--profile",
+        args.profile,
+        "--rows",
+        str(args.rows),
+        "--train-steps",
+        str(args.train_steps),
+        "--chunk-steps",
+        str(args.chunk_steps),
+        "--stages",
+        args.stages,
+        "--eval-rows",
+        str(args.eval_rows),
+        "--mine-limit",
+        str(args.mine_limit),
+        "--max-minutes",
+        str(args.max_minutes),
+        "--max-state-gib",
+        str(args.max_state_gib),
+        "--dataset-repo",
+        args.dataset_repo,
+        "--resume-repo",
+        args.resume_repo,
+        "--push-repo",
+        args.push_repo,
+    ]
+
+
 def launch(args: argparse.Namespace) -> int:
     """The Mac side: pack the pinned commit and start the run detached."""
     repo = pathlib.Path(args.repo).resolve()
@@ -734,35 +771,7 @@ def launch(args: argparse.Namespace) -> int:
             uploaded = call([colab, "upload", str(token), "embed-hard/hf_token", "-s", session])
             if uploaded:
                 return 1
-        remote = [
-            "run",
-            "--ref",
-            ref,
-            "--profile",
-            args.profile,
-            "--rows",
-            str(args.rows),
-            "--train-steps",
-            str(args.train_steps),
-            "--chunk-steps",
-            str(args.chunk_steps),
-            "--stages",
-            args.stages,
-            "--eval-rows",
-            str(args.eval_rows),
-            "--mine-limit",
-            str(args.mine_limit),
-            "--max-minutes",
-            str(args.max_minutes),
-            "--max-state-gib",
-            str(args.max_state_gib),
-            "--dataset-repo",
-            args.dataset_repo,
-            "--resume-repo",
-            args.resume_repo,
-            "--push-repo",
-            args.push_repo,
-        ]
+        remote = remote_command(argparse.Namespace(**{**vars(args), "ref": ref}))
         return call(
             [
                 colab,

@@ -12,6 +12,7 @@ import pathlib
 import re
 import sys
 import types
+import unittest.mock
 
 import pytest
 
@@ -141,6 +142,16 @@ def test_backoff_survives_thousands_of_straight_refusals():
 
 
 PINNED = "c4c28b900261b79d91d19c91f5f23041c3cd26d2"
+CAMPAIGN_ARGS = [
+    "--until-step",
+    "4000",
+    "--rows",
+    "128000",
+    "--resume-repo",
+    "o/r",
+    "--push-repo",
+    "o/p",
+]
 
 
 class FakeSubprocess:
@@ -172,9 +183,9 @@ def run_campaign(monkeypatch, tmp_path, launches, sessions):
     monkeypatch.setattr(module, "wait_for", lambda job, every: sessions[job]["exit"])
     monkeypatch.setattr(module, "text", lambda path: sessions[path.parent.name]["log"])
     monkeypatch.setattr(module, "hub_step", lambda repo: 0)
-    code = module.main(
-        ["--until-step", "4000", "--rows", "128000", "--resume-repo", "o/r", "--push-repo", "o/p"]
-    )
+    # These tests are for this script's own loop, which stays behind a flag
+    # while runs move onto colab-run.
+    code = module.main([*CAMPAIGN_ARGS, "--legacy-loop"])
     return module, fake, sleeps, code
 
 
@@ -608,3 +619,123 @@ def test_publication_uploads_only_what_this_run_produced():
     ]
     assert "if target.is_file() or fetch_baseline(args.resume_repo, name, target)" in body
     assert "if (OUT / name).is_file()" in body
+
+
+# --- the campaign as a declaration -------------------------------------------
+
+
+class SpecTest(unittest.TestCase):
+    def test_the_spec_takes_its_entry_arguments_from_the_driver(self) -> None:
+        # One definition: the same function the launch half calls.
+        import tomllib
+        import types
+
+        module = campaign()
+        args = module.parse_args(
+            [*CAMPAIGN_ARGS, "--gpu", "T4", "--profile", "auto", "--max-state-gib", "4.0"]
+        )
+        document = tomllib.loads(module.spec_text(args))
+        driver = module.load_driver()
+        values = types.SimpleNamespace(
+            ref=args.ref,
+            profile="auto",
+            rows=128000,
+            train_steps=4000,
+            chunk_steps=40,
+            stages="train,eval",
+            eval_rows=0,
+            mine_limit=0,
+            max_minutes=300.0,
+            max_state_gib=4.0,
+            dataset_repo=args.dataset_repo,
+            resume_repo="o/r",
+            push_repo="o/p",
+        )
+        self.assertEqual(document["entry"]["args"], driver.remote_command(values))
+        self.assertEqual((document["name"], document["accelerator"]), ("embed-campaign", "T4"))
+        self.assertEqual(
+            document["progress"],
+            {"repo": "o/r", "file": "progress.json", "key": "step", "target": 4000},
+        )
+        self.assertEqual(document["source"]["upload_as"], "embed-hard/repo.tar.gz")
+        self.assertEqual(document["source"]["ref"], args.ref)
+        self.assertTrue(document["entry"]["script"].endswith("colab_embed_hard.py"))
+
+    def test_an_argument_left_unset_takes_the_driver_default(self) -> None:
+        import tomllib
+
+        module = campaign()
+        document = tomllib.loads(module.spec_text(module.parse_args(CAMPAIGN_ARGS)))
+        args = document["entry"]["args"]
+        self.assertEqual(args[args.index("--profile") + 1], "auto")
+        self.assertEqual(args[args.index("--max-state-gib") + 1], "4.0")
+
+
+class DelegateTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.calls = []
+        self.specs = []
+
+    def wrap(self):
+        import subprocess
+
+        real = subprocess
+        calls, specs = self.calls, self.specs
+
+        class Wrap:
+            def run(self, *args, **kwargs):
+                return real.run(*args, **kwargs)
+
+            def call(self, argv, check=None):
+                calls.append(argv)
+                specs.append(pathlib.Path(argv[2]).read_text())
+                return 7
+
+        return Wrap()
+
+    def test_by_default_the_campaign_hands_the_run_to_colab_run(self) -> None:
+        module = campaign()
+        which = lambda name: "/tools/colab-run" if name == "colab-run" else None  # noqa: E731
+        with (
+            unittest.mock.patch.object(module, "subprocess", self.wrap()),
+            unittest.mock.patch.object(module.shutil, "which", which),
+        ):
+            code = module.main([*CAMPAIGN_ARGS, "--poll-seconds", "5"])
+        self.assertEqual(code, 7)
+        self.assertEqual(self.calls[0][:2], ["/tools/colab-run", "run"])
+        self.assertEqual(self.calls[0][-2:], ["--poll", "5.0"])
+        self.assertTrue(self.specs[0].startswith("schema = 1"))
+
+    def test_without_the_runner_it_says_what_is_missing(self) -> None:
+        import contextlib
+        import io
+
+        module = campaign()
+        err = io.StringIO()
+        with (
+            unittest.mock.patch.object(module.shutil, "which", lambda name: None),
+            contextlib.redirect_stderr(err),
+        ):
+            code = module.main(CAMPAIGN_ARGS)
+        self.assertEqual(code, 3)
+        self.assertIn("colab-run is not on PATH", err.getvalue())
+
+    def test_print_spec_prints_the_declaration_and_runs_nothing(self) -> None:
+        import contextlib
+        import io
+
+        module = campaign()
+        out = io.StringIO()
+        with (
+            unittest.mock.patch.object(module, "subprocess", self.wrap()),
+            contextlib.redirect_stdout(out),
+        ):
+            code = module.main([*CAMPAIGN_ARGS, "--print-spec"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, [])
+        self.assertIn("[progress]", out.getvalue())
+
+    def test_the_legacy_loop_is_still_reachable_on_request(self) -> None:
+        source = CAMPAIGN.read_text(encoding="utf-8")
+        self.assertIn('"--legacy-loop"', source)
+        self.assertIn("return legacy_main(args)", source)
