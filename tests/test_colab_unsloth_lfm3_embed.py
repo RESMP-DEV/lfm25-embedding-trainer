@@ -139,6 +139,10 @@ def test_the_recipe_keeps_the_pinned_stack_and_uses_the_trainer_for_logging_and_
     assert 'sys.path.insert(0, str(ROOT / "repo" / "src"))' in source
     assert "report_to=[" in source and '"wandb"' in source
     assert "resume_from_checkpoint=True" in source
+    # About 20,000 tokens a step without checkpointing ran out of memory on the L4.
+    assert "gradient_checkpointing=gradient_checkpointing" in source
+    assert "use_gradient_checkpointing=gradient_checkpointing" in source
+    assert "enable_input_require_grads()" in source
     assert "load_best_model_at_end=True" in source
     assert "metric_for_best_model=" in source
     assert "adapt_unsloth(llama)" in source

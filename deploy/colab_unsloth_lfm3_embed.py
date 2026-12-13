@@ -193,7 +193,16 @@ class RetrievalEvaluator:
 
 
 def training_arguments(
-    output_dir: pathlib.Path, *, arm, steps, batch, accum, lr, validate_every, prompts
+    output_dir: pathlib.Path,
+    *,
+    arm,
+    steps,
+    batch,
+    accum,
+    lr,
+    validate_every,
+    prompts,
+    gradient_checkpointing: bool,
 ):
     from sentence_transformers import SentenceTransformerTrainingArguments
     from sentence_transformers.training_args import BatchSamplers
@@ -209,6 +218,10 @@ def training_arguments(
         weight_decay=0.1,
         bf16=True,
         logging_steps=1,
+        # A step is 8 rows by 5 texts, about 20,000 tokens: without
+        # checkpointing it does not fit a 22 GiB L4 (22.00 GiB in use, OOM).
+        gradient_checkpointing=gradient_checkpointing,
+        gradient_checkpointing_kwargs={"use_reentrant": False} if gradient_checkpointing else None,
         eval_strategy="steps",
         eval_steps=validate_every,
         save_strategy="steps",
@@ -325,7 +338,7 @@ def load(packaged: pathlib.Path, max_length: int, backend: str, use_kernels: boo
     return model
 
 
-def add_lora(model, rank: int, backend: str):
+def add_lora(model, rank: int, backend: str, gradient_checkpointing: bool = False):
     """Attach LoRA to every LFM3 projection and prove each one received an adapter."""
     from peft.tuners.tuners_utils import BaseTunerLayer
 
@@ -350,7 +363,7 @@ def add_lora(model, rank: int, backend: str):
             lora_dropout=0.0,
             bias="none",
             random_state=42,
-            use_gradient_checkpointing=False,
+            use_gradient_checkpointing=gradient_checkpointing,
             task_type="FEATURE_EXTRACTION",
         )
     else:
@@ -367,6 +380,11 @@ def add_lora(model, rank: int, backend: str):
                 task_type="FEATURE_EXTRACTION",
             ),
         )
+        if gradient_checkpointing:
+            # Checkpointed blocks see inputs that do not require a gradient
+            # unless the embedding output is marked; PEFT's adapters would
+            # otherwise train nothing without an error.
+            model[0].auto_model.get_base_model().enable_input_require_grads()
     adapted = adapted_modules(model.named_modules(), BaseTunerLayer)
     unadapted = [name for name in targets if not adapted.get(name)]
     if unadapted:
@@ -448,6 +466,7 @@ def train(model, args, out: pathlib.Path, train_set, evaluation_set, validation:
         lr=args.lr,
         validate_every=args.validate_every,
         prompts=prompt_map(args.max_negatives),
+        gradient_checkpointing=args.gradient_checkpointing,
     )
     trainer = SentenceTransformerTrainer(
         model=model,
@@ -519,6 +538,13 @@ def parse_args(argv=None):
     parser.add_argument("--wandb-group", default="lfm3-embed-unsloth-v1")
     parser.add_argument("--wandb-project", default="lfm3-embed-sweep")
     parser.add_argument("--stages", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="checkpoint activations; off matches the notebook's default "
+        "and does not fit this step on an L4",
+    )
     parser.add_argument(
         "--unsloth-no-compile",
         action=argparse.BooleanOptionalAction,
@@ -644,7 +670,7 @@ def main(argv=None) -> int:
             )
             backend = "sentence-transformers"
             model = load(packaged, args.max_length, backend, args.use_kernels)
-        model = add_lora(model, args.lora_r, backend)
+        model = add_lora(model, args.lora_r, backend, args.gradient_checkpointing)
         result["lora_r"] = args.lora_r
         result["backend"] = backend
         train_set, evaluation_set, validation = stage_datasets(args, out)
