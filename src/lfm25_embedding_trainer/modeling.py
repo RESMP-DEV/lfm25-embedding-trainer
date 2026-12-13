@@ -361,8 +361,18 @@ def apply_trainable_modules(model: Any, train_modules: str) -> int:
 
 
 LORA_TARGETS: tuple[str, ...] = (
-    "q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "out_proj",
-    "w1", "w2", "w3", "gate_proj", "up_proj", "down_proj",
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "in_proj",
+    "out_proj",
+    "w1",
+    "w2",
+    "w3",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
 )
 
 
@@ -403,19 +413,23 @@ def apply_lora(transformer: Any, rank: int, alpha: int, dropout: float) -> tuple
 def convert_to_float8(model: Any) -> int:
     """Swap the linear layers for torchao float8 training layers.
 
-    Returns the number of layers converted. Whether the device can run them is
-    for the first step to prove: the L4 is Ada and has FP8 tensor cores.
+    Returns the number of layers converted. torchao renamed its entry point:
+    0.10 exports ``convert_to_float8_training`` and no longer exports
+    ``swap_linear_with_float8_linear``, so both names are accepted. Whether the
+    device can run them is for the first step to prove.
     """
     try:
-        from torchao.float8 import swap_linear_with_float8_linear
-    except ImportError as exc:  # pragma: no cover - depends on the runtime
+        import torchao.float8 as float8
+    except ImportError as exc:
         raise RuntimeError(
-            "precision fp8 needs the torchao package on the runtime; install it or use bf16"
+            f"precision fp8 needs the torchao package on the runtime ({exc}); "
+            "install it or use bf16"
         ) from exc
-    before = sum(1 for module in model.modules() if type(module).__name__ == "Linear")
-    swap_linear_with_float8_linear(model, enable_e4m3=True, enable_e5m2=False)
-    after = sum(1 for module in model.modules() if type(module).__name__ == "Linear")
-    return before - after
+    if hasattr(float8, "convert_to_float8_training"):
+        float8.convert_to_float8_training(model)
+    else:
+        float8.swap_linear_with_float8_linear(model, enable_e4m3=True, enable_e5m2=False)
+    return sum(1 for module in model.modules() if "Float8Linear" in type(module).__name__)
 
 
 def _dtype_matches(dtype: Any, expected: Any) -> bool:
