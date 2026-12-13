@@ -523,7 +523,8 @@ def parse_args(argv=None):
         "--unsloth-no-compile",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="set Unsloth's own UNSLOTH_COMPILE_DISABLE; its compiled first step ran out of memory on a 22 GiB L4",
+        help="set Unsloth's own UNSLOTH_COMPILE_DISABLE: its compiled first step "
+        "ran out of memory on a 22 GiB L4",
     )
     parser.add_argument(
         "--unsloth-ref",
