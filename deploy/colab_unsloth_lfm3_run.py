@@ -60,6 +60,12 @@ def main() -> int:
     parser.add_argument("--wandb-key", default="")
     parser.add_argument("--script-arg", action="append", default=[])
     parser.add_argument("--timeout", type=float, default=0)
+    parser.add_argument(
+        "--use-session",
+        default="",
+        help="stage and run on a session that already exists, such as one "
+        "held by colab-capacity --claim",
+    )
     args = parser.parse_args()
 
     if args.wait_job:
@@ -80,7 +86,11 @@ def main() -> int:
             check=True,
         )
         for command in (
-            ["colab", "new", "--gpu", args.gpu, "-s", args.session],
+            *(
+                []
+                if args.use_session
+                else [["colab", "new", "--gpu", args.gpu, "-s", args.session]]
+            ),
             ["colab", "upload", str(archive), "embed-hard/repo.tar.gz", "-s", args.session],
             ["colab", "upload", str(token), "embed-hard/hf_token", "-s", args.session],
             ["colab", "upload", key, "embed-hard/wandb_key", "-s", args.session],
