@@ -202,7 +202,6 @@ def training_arguments(
     lr,
     validate_every,
     prompts,
-    gradient_checkpointing: bool,
 ):
     from sentence_transformers import SentenceTransformerTrainingArguments
     from sentence_transformers.training_args import BatchSamplers
@@ -218,10 +217,11 @@ def training_arguments(
         weight_decay=0.1,
         bf16=True,
         logging_steps=1,
-        # A step is 8 rows by 5 texts, about 20,000 tokens: without
-        # checkpointing it does not fit a 22 GiB L4 (22.00 GiB in use, OOM).
-        gradient_checkpointing=gradient_checkpointing,
-        gradient_checkpointing_kwargs={"use_reentrant": False} if gradient_checkpointing else None,
+        # Checkpointing is switched on at the model before the trainer runs.
+        # transformers 5.24's Trainer calls gradient_checkpointing_enable with
+        # every_n_layers and offload, which the Sentence Transformers model
+        # does not accept (TypeError on both backends).
+        gradient_checkpointing=False,
         eval_strategy="steps",
         eval_steps=validate_every,
         save_strategy="steps",
@@ -456,6 +456,10 @@ def train(model, args, out: pathlib.Path, train_set, evaluation_set, validation:
     # scale 20 is temperature 0.05, the value the trainer's own runs used. The
     # loss is one-directional: anchors pick their positive out of the batch's
     # positives and the mined negatives.
+    if args.gradient_checkpointing:
+        # A step is 8 rows by 5 texts, about 20,000 tokens: without
+        # checkpointing it does not fit a 22 GiB L4 (22.00 GiB in use, OOM).
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     loss = losses.MultipleNegativesRankingLoss(model, scale=20.0)
     arguments = training_arguments(
         out / "trainer",
@@ -466,7 +470,6 @@ def train(model, args, out: pathlib.Path, train_set, evaluation_set, validation:
         lr=args.lr,
         validate_every=args.validate_every,
         prompts=prompt_map(args.max_negatives),
-        gradient_checkpointing=args.gradient_checkpointing,
     )
     trainer = SentenceTransformerTrainer(
         model=model,

@@ -140,7 +140,14 @@ def test_the_recipe_keeps_the_pinned_stack_and_uses_the_trainer_for_logging_and_
     assert "report_to=[" in source and '"wandb"' in source
     assert "resume_from_checkpoint=True" in source
     # About 20,000 tokens a step without checkpointing ran out of memory on the L4.
-    assert "gradient_checkpointing=gradient_checkpointing" in source
+    # transformers 5.24's Trainer passes every_n_layers and offload, which the
+    # Sentence Transformers model rejects; the model is switched on before it.
+    assert (
+        'model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})'
+        in source
+    )
+    assert "gradient_checkpointing=False" in source
+    assert "every_n_layers" not in source.split("gradient_checkpointing=False")[1][:200]
     assert "use_gradient_checkpointing=gradient_checkpointing" in source
     assert "enable_input_require_grads()" in source
     assert "load_best_model_at_end=True" in source
