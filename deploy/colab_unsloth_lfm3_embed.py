@@ -173,6 +173,14 @@ class RetrievalEvaluator:
         self.pairs_path = pairs_path
         self.batch_size = batch_size
 
+    # Sentence Transformers wraps evaluators in a SequentialEvaluator that
+    # iterates them; a bare callable fails there as "not iterable".
+    def __iter__(self):
+        yield self
+
+    def __len__(self) -> int:
+        return 1
+
     def __call__(self, model, output_path=None, epoch=-1, steps=-1, **_) -> dict[str, float]:
         from lfm25_embedding_trainer.evaluation import evaluate_retrieval
 

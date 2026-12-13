@@ -82,6 +82,13 @@ def test_the_query_column_uses_the_query_prompt_and_every_document_the_document_
     }
 
 
+def test_the_evaluator_can_be_wrapped_by_sentence_transformers():
+    module = recipe()
+    evaluator = module.RetrievalEvaluator(pathlib.Path("dev.jsonl"), 32)
+    assert len(list(evaluator)) == 1 and len(evaluator) == 1
+    assert evaluator.primary_metric == "mrr"
+
+
 def test_only_scalar_metrics_reach_the_trainer():
     module = recipe()
     report = {
