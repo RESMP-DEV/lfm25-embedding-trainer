@@ -117,8 +117,13 @@ def hub_step(resume_repo: str, attempts: int = 3, runner=None, sleep=time.sleep)
 
 
 def head_ref() -> str:
-    """The commit the driver's checkout is at, pinned once at start."""
-    repo = pathlib.Path(__file__).resolve().parents[2]
+    """The commit the driver's checkout is at, pinned once at start.
+
+    This file is ``<repo>/deploy/colab_embed_campaign.py``, so the checkout
+    is ``parents[1]``. Going one higher leaves it, and ``git rev-parse`` would
+    then pin whatever repository, if any, contains that directory.
+    """
+    repo = pathlib.Path(__file__).resolve().parents[1]
     done = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=False
     )

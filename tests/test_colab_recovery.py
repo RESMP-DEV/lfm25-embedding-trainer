@@ -301,6 +301,24 @@ def test_only_the_allocation_step_is_judged():
     assert module.is_allocation_refusal("[colab] outcome=capacity_wait accelerator=L4")
 
 
+def test_head_ref_pins_this_checkout_with_the_real_git():
+    # Found in review: the root was resolved one directory too high, so with
+    # --ref omitted the loop pinned a foreign commit or could not start. The
+    # fake in the other tests answers any git call, which hid it.
+    import subprocess as real_subprocess
+
+    module = campaign()
+    pinned = module.head_ref()
+    assert len(pinned) == 40 and int(pinned, 16) >= 0
+    expected = real_subprocess.run(
+        ["git", "-C", str(CAMPAIGN.parent), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert pinned == expected
+
+
 def test_a_launch_that_fails_for_another_reason_stops_the_loop(monkeypatch, tmp_path):
     _, fake, sleeps, code = run_campaign(
         monkeypatch, tmp_path, [(2, "usage: colab new ...\nerror: bad arguments\n")], {}
