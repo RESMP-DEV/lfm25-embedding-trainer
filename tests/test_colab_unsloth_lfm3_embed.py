@@ -104,6 +104,9 @@ def test_the_recipe_keeps_the_pinned_stack_and_uses_the_trainer_for_logging_and_
     assert "load_best_model_at_end=True" in source
     assert "metric_for_best_model=" in source
     assert "adapt_unsloth(llama)" in source
+    # Unsloth may not load on the stack LFM3 needs; the recipe must still run.
+    assert 'choices=["auto", "unsloth", "sentence-transformers"]' in source
+    assert "backend": backend' in source
     assert "pooling_mode_lasttoken" in (
         pathlib.Path(__file__).resolve().parents[1] / "scripts/package_lfm3_st.py"
     ).read_text(encoding="utf-8")

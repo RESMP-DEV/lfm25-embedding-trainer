@@ -15,7 +15,9 @@ names the projections to adapt.
 
 Unsloth's install cell pins ``transformers==4.57.6``. LFM3's modeling code
 imports transformers 5 interfaces, so this script keeps the trainer's pinned
-stack and adds Unsloth without dependencies.
+stack and adds Unsloth without dependencies. If Unsloth still will not load
+on it, the same recipe runs on sentence-transformers and PEFT instead, and the
+result names the backend that ran.
 
 Each stage prints one ``STAGE <name> <json>`` line. A failing stage stops the
 run with its traceback and still writes ``result.json``.
@@ -232,31 +234,53 @@ def package_base(repo: pathlib.Path) -> pathlib.Path:
     return packaged
 
 
-def adapt() -> dict:
+def choose_backend(preferred: str) -> str:
+    """``unsloth`` when it imports and accepts the LFM3 adaptation, else ``sentence-transformers``.
+
+    Unsloth declares support up to transformers 5.18 and LFM3 needs a newer
+    stack. The recipe is the same on both backends: LoRA on the LFM3
+    projections, then the Sentence Transformers trainer.
+    """
     from lfm25_embedding_trainer.unsloth_lfm3 import adapt_unsloth
 
+    if preferred == "sentence-transformers":
+        return preferred
     try:
+        import unsloth  # noqa: F401
         from unsloth.models import llama
-    except ImportError as error:
-        raise RuntimeError(f"the installed Unsloth does not import: {error}") from error
-    return stage("adapt", adapt_unsloth(llama))
+
+        report = adapt_unsloth(llama)
+    except Exception as error:  # any failure here means Unsloth cannot load this stack
+        if preferred == "unsloth":
+            raise
+        stage(
+            "backend",
+            {
+                "backend": "sentence-transformers",
+                "unsloth_unavailable": f"{type(error).__name__}: {error}",
+            },
+        )
+        return "sentence-transformers"
+    stage("backend", {"backend": "unsloth", "adaptation": report})
+    return "unsloth"
 
 
-def load(packaged: pathlib.Path, max_length: int):
-    try:
+def load(packaged: pathlib.Path, max_length: int, backend: str):
+    if backend == "unsloth":
         from unsloth import FastSentenceTransformer
-    except ImportError as error:
-        raise RuntimeError(
-            f"the installed Unsloth has no FastSentenceTransformer: {error}"
-        ) from error
 
-    model = FastSentenceTransformer.from_pretrained(
-        str(packaged),
-        max_seq_length=max_length,
-        load_in_16bit=True,
-        full_finetuning=False,
-        trust_remote_code=False,
-    )
+        model = FastSentenceTransformer.from_pretrained(
+            str(packaged),
+            max_seq_length=max_length,
+            load_in_16bit=True,
+            full_finetuning=False,
+            trust_remote_code=False,
+        )
+    else:
+        from sentence_transformers import SentenceTransformer
+
+        model = SentenceTransformer(str(packaged), trust_remote_code=False)
+        model.max_seq_length = max_length
     transformer = model[0].auto_model
     stage(
         "load",
@@ -272,10 +296,9 @@ def load(packaged: pathlib.Path, max_length: int):
     return model
 
 
-def add_lora(model, rank: int):
+def add_lora(model, rank: int, backend: str):
     """Attach LoRA to every LFM3 projection and prove each one received an adapter."""
     from peft.tuners.tuners_utils import BaseTunerLayer
-    from unsloth import FastSentenceTransformer
 
     from lfm25_embedding_trainer.unsloth_lfm3 import (
         LFM3_LORA_TARGET_MODULES,
@@ -287,17 +310,34 @@ def add_lora(model, rank: int):
     coverage = target_coverage(model.named_modules(), targets)
     if coverage["missing"]:
         raise RuntimeError(f"the model has no module named {coverage['missing']}")
-    model = FastSentenceTransformer.get_peft_model(
-        model,
-        r=rank,
-        target_modules=targets,
-        lora_alpha=2 * rank,
-        lora_dropout=0.0,
-        bias="none",
-        random_state=42,
-        use_gradient_checkpointing=False,
-        task_type="FEATURE_EXTRACTION",
-    )
+    if backend == "unsloth":
+        from unsloth import FastSentenceTransformer
+
+        model = FastSentenceTransformer.get_peft_model(
+            model,
+            r=rank,
+            lora_alpha=2 * rank,
+            target_modules=targets,
+            lora_dropout=0.0,
+            bias="none",
+            random_state=42,
+            use_gradient_checkpointing=False,
+            task_type="FEATURE_EXTRACTION",
+        )
+    else:
+        from peft import LoraConfig, get_peft_model
+
+        model[0].auto_model = get_peft_model(
+            model[0].auto_model,
+            LoraConfig(
+                r=rank,
+                lora_alpha=2 * rank,
+                target_modules=targets,
+                lora_dropout=0.0,
+                bias="none",
+                task_type="FEATURE_EXTRACTION",
+            ),
+        )
     adapted = adapted_modules(model.named_modules(), BaseTunerLayer)
     unadapted = [name for name in targets if not adapted.get(name)]
     if unadapted:
@@ -311,6 +351,7 @@ def add_lora(model, rank: int):
         {
             "rank": rank,
             "alpha": 2 * rank,
+            "backend": backend,
             "modules_on_model": coverage["counts"],
             "modules_adapted": adapted,
             "trainable_parameters": trainable,
@@ -439,6 +480,12 @@ def parse_args(argv=None):
     parser.add_argument("--wandb-group", default="lfm3-embed-unsloth-v1")
     parser.add_argument("--wandb-project", default="lfm3-embed-sweep")
     parser.add_argument(
+        "--backend",
+        choices=["auto", "unsloth", "sentence-transformers"],
+        default="auto",
+        help="auto uses Unsloth and falls back to the same recipe on sentence-transformers",
+    )
+    parser.add_argument(
         "--resume-check",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -491,9 +538,9 @@ def main(argv=None) -> int:
     try:
         result["install"] = install(ROOT / "repo")
         packaged = package_base(ROOT / "repo")
-        result["adapt"] = adapt()
-        model = load(packaged, args.max_length)
-        model = add_lora(model, args.lora_r)
+        backend = choose_backend(args.backend)
+        model = load(packaged, args.max_length, backend)
+        model = add_lora(model, args.lora_r, backend)
         result["lora_r"] = args.lora_r
         train_set, evaluation_set, validation = stage_datasets(args, out)
         result.update(train(model, args, out, train_set, evaluation_set, validation))
