@@ -406,7 +406,10 @@ def train(model, args, out: pathlib.Path, train_set, evaluation_set, validation:
     from sentence_transformers import SentenceTransformerTrainer, losses
     from transformers import EarlyStoppingCallback
 
-    loss = losses.MultipleNegativesRankingLoss(model, symmetric=True)
+    # scale 20 is temperature 0.05, the value the trainer's own runs used. The
+    # loss is one-directional: anchors pick their positive out of the batch's
+    # positives and the mined negatives.
+    loss = losses.MultipleNegativesRankingLoss(model, scale=20.0)
     arguments = training_arguments(
         out / "trainer",
         arm=args.arm,
