@@ -148,6 +148,12 @@ def test_the_recipe_keeps_the_pinned_stack_and_uses_the_trainer_for_logging_and_
     # ST 5.x's MultipleNegativesRankingLoss has no symmetric argument.
     assert "MultipleNegativesRankingLoss(model, scale=20.0)" in source
     # The hand-rolled arm lost 150 trained steps to datetime.UTC on the VM.
+    # Unsloth's compiled first step ran out of memory on a 22 GiB L4; its own
+    # switch turns compilation off, and it must be set before Unsloth imports.
+    assert 'os.environ["UNSLOTH_COMPILE_DISABLE"] = "1"' in source
+    assert source.index('os.environ["UNSLOTH_COMPILE_DISABLE"]') < source.index(
+        "backend = choose_backend(args.backend)"
+    )
     assert "datetime.now(datetime.UTC)" not in source
     assert "from datetime import UTC" not in source
     assert "pooling_mode_lasttoken" in (

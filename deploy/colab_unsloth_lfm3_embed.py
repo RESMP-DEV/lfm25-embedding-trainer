@@ -101,6 +101,7 @@ def install(repo: pathlib.Path, unsloth_ref: str) -> dict:
             "executable": sys.executable,
             "unsloth_ref": unsloth_ref,
             "without_deps": without_deps,
+            "unsloth_compile_disabled": os.environ.get("UNSLOTH_COMPILE_DISABLE") == "1",
             "versions": after,
         },
     )
@@ -519,6 +520,12 @@ def parse_args(argv=None):
     parser.add_argument("--wandb-project", default="lfm3-embed-sweep")
     parser.add_argument("--stages", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
+        "--unsloth-no-compile",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="set Unsloth's own UNSLOTH_COMPILE_DISABLE; its compiled first step ran out of memory on a 22 GiB L4",
+    )
+    parser.add_argument(
         "--unsloth-ref",
         default="1e0539b1e7bb0f17edf530c863d20af26b2ce6b4",
         help="unsloth commit to adapt; the default is the one the adaptation was written against",
@@ -615,6 +622,9 @@ def main(argv=None) -> int:
     sys.path.insert(0, str(ROOT / "repo" / "src"))
     started = time.monotonic()
     result: dict = {"arm": args.arm, "group": args.wandb_group, "rc": 1}
+    # Unsloth reads this at import, so it is set before any stage touches it.
+    if args.unsloth_no_compile:
+        os.environ["UNSLOTH_COMPILE_DISABLE"] = "1"
     try:
         result["install"] = install(ROOT / "repo", args.unsloth_ref)
         packaged = package_base(ROOT / "repo")
