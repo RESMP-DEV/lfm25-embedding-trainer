@@ -79,7 +79,7 @@ def main() -> int:
     run([sys.executable, "-m", "pip", "install", "-q", "bitsandbytes"], check=True)
     if args.torchao:
         run([sys.executable, "-m", "pip", "install", "-q", "torchao"], check=True)
-    from huggingface_hub import HfApi, hf_hub_download
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
     api = HfApi()
     negatives = hf_hub_download(
@@ -98,7 +98,8 @@ def main() -> int:
             [
                 sys.executable,
                 ROOT / "repo/scripts/package_lfm3_st.py",
-                "LiquidAI/LFM3-1.7B-Base",
+                # The packaging script takes a local snapshot directory, not a repo id.
+                snapshot_download("LiquidAI/LFM3-1.7B-Base"),
                 packaged,
                 "2048",
                 "--force",
