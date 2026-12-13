@@ -248,6 +248,51 @@ Each output row contains the original ID and a normalized floating-point vector.
 JSONL into the vector store of your choice. Use `--prompt-name query` when embedding live search
 queries; `document` is the default because bulk export normally builds the document index.
 
+## Unsloth recipe for LFM3
+
+LoRA runs can skip the trainer's own step loop. `deploy/colab_unsloth_lfm3_embed.py`
+runs the recipe from Unsloth's Qwen3-Embedding notebook on LFM3-1.7B-Base:
+`FastSentenceTransformer` loads the packaged model, `get_peft_model` adds LoRA, and
+`SentenceTransformerTrainer` runs `MultipleNegativesRankingLoss` over mined hard
+negatives with evaluation every few steps, Weights & Biases, best-checkpoint
+selection and checkpoint resume. The optimizer, gradient accumulation, logging and
+checkpointing come from `transformers` and `sentence-transformers`, not from
+`training.py`.
+
+Unsloth has no LFM3 entry. Its LFM2 support is a default LoRA target list keyed on
+`model_type`, and LFM3 keeps LFM2's block layout while renaming the attention
+output projection to `o_proj`. `lfm25_embedding_trainer.unsloth_lfm3.adapt_unsloth`
+registers `lfm3` and names the nine projections to adapt: `q_proj`, `k_proj`,
+`v_proj`, `o_proj`, the short convolution's `in_proj` and `out_proj`, and `w1`, `w2`,
+`w3`. Without it Unsloth's Llama list adapts attention only and misses the
+convolution blocks and the MLP. The script also passes that list explicitly and
+refuses to continue if any projection received no adapter.
+
+Two things about the installed stack matter. Unsloth's notebook pins
+`transformers==4.57.6`, and LFM3's modeling code imports transformers 5 interfaces,
+so the script keeps this project's pinned stack and adds Unsloth without
+dependencies. Unsloth declares support only up to `transformers 5.18`; if it will
+not import on the newer stack, the same recipe runs on `sentence-transformers` and
+PEFT, and the result names the backend that ran.
+
+Load the packaged layout, never the plain base checkpoint: Unsloth falls back to
+mean pooling for a repository without `modules.json`, and this model needs
+last-token pooling. The recipe's loss does not apply this project's identity mask,
+so a mined negative that is a known positive for another query in the batch counts
+as a negative; the masked loss in `training.py` remains the path where that matters.
+
+Run it on a Colab L4 from this checkout:
+
+```bash
+python deploy/colab_unsloth_lfm3_run.py --session unsloth-lora16-neg3
+```
+
+The launcher opens the session, stages the repository and credentials, and starts
+the recipe detached. Pass `--wait-job` and `--wait-session` to take the runtime
+over from a job that is still running. Each stage prints one `STAGE` line, and the
+result lands in `results/<group>/<arm>/result.json` on the private results
+repository.
+
 ## Implementation notes
 
 The model repository uses Sentence Transformers plus custom Transformers code. This project loads
