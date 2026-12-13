@@ -268,7 +268,8 @@ def choose_backend(preferred: str) -> str:
 def load(packaged: pathlib.Path, max_length: int, backend: str, use_kernels: bool):
     # The trainer loads LFM3 with use_kernels=False; transformers 5.26 defaults
     # it to True and tries to fetch a kernel. Passing it keeps runs comparable.
-    model_args = {"use_kernels": use_kernels}
+    # use_kernels is a config field: both loaders forward ``config_kwargs`` to it.
+    config_kwargs = {"use_kernels": use_kernels}
     if backend == "unsloth":
         from unsloth import FastSentenceTransformer
 
@@ -278,12 +279,14 @@ def load(packaged: pathlib.Path, max_length: int, backend: str, use_kernels: boo
             load_in_16bit=True,
             full_finetuning=False,
             trust_remote_code=False,
-            model_args=model_args,
+            config_kwargs=config_kwargs,
         )
     else:
         from sentence_transformers import SentenceTransformer
 
-        model = SentenceTransformer(str(packaged), trust_remote_code=False, model_args=model_args)
+        model = SentenceTransformer(
+            str(packaged), trust_remote_code=False, config_kwargs=config_kwargs
+        )
         model.max_seq_length = max_length
     transformer = model[0].auto_model
     stage(
