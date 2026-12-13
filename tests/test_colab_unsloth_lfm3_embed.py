@@ -147,7 +147,7 @@ def test_the_recipe_keeps_the_pinned_stack_and_uses_the_trainer_for_logging_and_
         in source
     )
     assert "gradient_checkpointing=False" in source
-    assert "every_n_layers" not in source.split("gradient_checkpointing=False")[1][:200]
+    assert "every_n_layers=" not in source
     assert "use_gradient_checkpointing=gradient_checkpointing" in source
     assert "enable_input_require_grads()" in source
     assert "load_best_model_at_end=True" in source
