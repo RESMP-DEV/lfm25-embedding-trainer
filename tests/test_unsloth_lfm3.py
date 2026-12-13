@@ -112,8 +112,8 @@ def test_adapters_are_counted_by_target_name():
             self.layer_name = layer_name
 
     named = [
-        ("model.layers.0.conv.w1", Tuner("model.layers.0.conv.w1")),
-        ("model.layers.1.attention.q_proj", Tuner("model.layers.1.attention.q_proj")),
-        ("model.layers.1.attention.q_proj.base_layer", object()),
+        ("model.layers.0.mlp.w1", Tuner()),
+        ("model.layers.1.self_attn.q_proj", Tuner()),
+        ("model.layers.1.self_attn.q_proj.base_layer", object()),
     ]
-    assert unsloth_lfm3.adapted_modules(iter(named), Tuner) == {"q_proj": 1, "w1": 1}
+    assert unsloth_lfm3.adapted_modules(named, Tuner) == {"q_proj": 1, "w1": 1}

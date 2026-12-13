@@ -20,7 +20,7 @@ It is a local patch kept in this repository; it is not sent upstream.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from typing import Any
 
 LFM3_MODEL_TYPE = "lfm3"
@@ -147,13 +147,16 @@ def target_coverage(
     }
 
 
-def adapted_modules(named_modules: Iterator[tuple[str, Any]], base_tuner: Any) -> dict[str, int]:
-    """Count adapter layers by target name, on a model that already has adapters."""
+def adapted_modules(named_modules: Iterable[tuple[str, Any]], base_tuner: Any) -> dict[str, int]:
+    """Count adapter layers by target name, on a model that already has adapters.
+
+    PEFT replaces the target module with the adapter, so the adapter's path in
+    ``named_modules`` ends with the projection it adapts.
+    """
     counts: dict[str, int] = {}
-    for _, module in named_modules:
-        if isinstance(module, base_tuner):
-            name = getattr(module, "layer_name", None)
-            if isinstance(name, str):
-                leaf = name.rsplit(".", 1)[-1]
-                counts[leaf] = counts.get(leaf, 0) + 1
+    for name, module in named_modules:
+        if not isinstance(module, base_tuner):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        counts[leaf] = counts.get(leaf, 0) + 1
     return dict(sorted(counts.items()))
