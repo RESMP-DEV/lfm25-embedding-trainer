@@ -36,7 +36,7 @@ JOB_ID = re.compile(r"Detached job (\d+-\d+-[0-9a-f]+)")
 # that moment, so it is retried; any other launch failure stops the loop.
 REFUSAL = re.compile(
     r"outcome=(?:capacity_wait|allocation_refused)"
-    r"|Backend returned HTTP 50[234]"
+    r"|Backend returned HTTP (?:50[234]|412)"
     r"|Allocation refused \(precondition failed\)"
 )
 # The floor and ceiling colab-capacity measured for the same endpoint.
@@ -83,26 +83,54 @@ def hub_step(resume_repo: str, attempts: int = 3, runner=None, sleep=time.sleep)
     """
     runner = runner or subprocess.run
     for attempt in range(attempts):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = pathlib.Path(tmp)
-            done = runner(
-                [
-                    "hf", "download", resume_repo, "progress.json",
-                    "--repo-type", "model", "--local-dir", str(target),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            path = target / "progress.json"
-            if not done.returncode and path.is_file():
-                try:
-                    return int(json.loads(path.read_text()).get("step", 0))
-                except (TypeError, ValueError):
-                    pass
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                target = pathlib.Path(tmp)
+                done = runner(
+                    [
+                        "hf", "download", resume_repo, "progress.json",
+                        "--repo-type", "model", "--local-dir", str(target),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                path = target / "progress.json"
+                if not done.returncode and path.is_file():
+                    value = json.loads(path.read_text())
+                    if isinstance(value, dict):
+                        return int(value.get("step", 0))
+        except (OSError, AttributeError, TypeError, ValueError):
+            # A missing `hf` binary, an unreadable file or a JSON document
+            # that is not an object all mean "not known", which is what this
+            # function returns after its retries.
+            pass
         if attempt + 1 < attempts:
             sleep(5 * (attempt + 1))
     return 0
+
+
+def head_ref() -> str:
+    """The commit the driver's checkout is at, pinned once at start."""
+    repo = pathlib.Path(__file__).resolve().parents[2]
+    done = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=False
+    )
+    if done.returncode:
+        raise SystemExit(f"cannot pin the run's commit: {done.stderr.strip()[:200]}")
+    return done.stdout.strip()
+
+
+def driver_default(name: str):
+    """A default from the driver, so a relaunch passes it instead of relying
+    on the driver's file being unchanged."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("colab_embed_driver", DRIVER)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, name)
 
 
 def launch_command(args: argparse.Namespace, session: str) -> list[str]:
@@ -151,12 +179,21 @@ def next_delay(refusals: int, jitter=random.random) -> float:
     cap: a refusal is a statement about capacity at that moment, and the
     launch failures that do mean "stop" are the ones not classified as one.
     """
-    base = min(FLOOR * 2**refusals, CEILING)
+    # The exponent is capped before it is used: FLOOR * 2**refusals overflows
+    # a float after about a thousand straight refusals, and the ceiling is
+    # reached long before that.
+    base = min(FLOOR * 2**min(refusals, 8), CEILING)
     return base * (1 + 0.25 * jitter())
 
 
 def journal(
-    prefix: str, session: str, job: str, code: int | None, step: int, command: list[str]
+    prefix: str,
+    session: str,
+    job: str | None,
+    code: int | None,
+    step: int | None,
+    command: list[str],
+    event: str = "finished",
 ) -> None:
     """Append one line per session, with the arguments it was launched with."""
     try:
@@ -167,6 +204,7 @@ def journal(
                 json.dumps(
                     {
                         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "event": event,
                         "session": session,
                         "job": job,
                         "exit": code,
@@ -219,6 +257,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-state-gib", type=float)
     parser.add_argument("--mine-limit", type=int)
     args = parser.parse_args(argv)
+    # Pin what a relaunch must repeat. Left unset, every session would train
+    # whatever the checkout is at by then and the driver's default dataset,
+    # while resuming a checkpoint that was trained on another one.
+    args.ref = args.ref or head_ref()
+    args.dataset_repo = args.dataset_repo or driver_default("DEFAULT_DATASET_REPO")
+    print(
+        f"[campaign] pinned commit {args.ref[:12]} and dataset {args.dataset_repo}",
+        flush=True,
+    )
 
     last = -1
     iteration = 0
@@ -233,7 +280,9 @@ def main(argv: list[str] | None = None) -> int:
         job = JOB_ID.search(output)
         if launched.returncode or job is None:
             run(["colab", "stop", "-s", session])
-            if launched.returncode and is_allocation_refusal(output):
+            # Judged by the output, not the exit code: nothing started either
+            # way, and a refusal printed with a zero exit is still a refusal.
+            if is_allocation_refusal(output):
                 # The runtime was refused, not the launch: another session may
                 # hold the slots, or capacity is shut for the moment. The
                 # iteration is not consumed, and nothing was trained.
@@ -243,6 +292,10 @@ def main(argv: list[str] | None = None) -> int:
                     f"[campaign] session {session} was refused a runtime; "
                     f"retrying in {delay:.0f}s",
                     flush=True,
+                )
+                journal(
+                    args.session_prefix, session, None, launched.returncode, None, command,
+                    event="refused",
                 )
                 time.sleep(delay)
                 continue

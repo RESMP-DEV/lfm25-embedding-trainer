@@ -269,48 +269,75 @@ def fetch_mined(resume_repo: str, mined_path: str) -> bool:
     return True
 
 
-def fetch_baseline(resume_repo: str, name: str, target: pathlib.Path) -> None:
+def fetch_baseline(resume_repo: str, name: str, target: pathlib.Path) -> bool:
     """Copy one baseline file from the Hub, from where this script puts them.
 
     Baselines are uploaded to the repo root (``path_in_repo=artifact.name``),
     but they were only ever fetched from ``baseline/``, which older runs wrote.
     So a fresh runtime read a stale copy, or found nothing.
+
+    Returns whether the file was fetched. A file that is missing, or that the
+    Hub will not hand over just now, is reported and left out: this runs after
+    training and evaluation have finished, and a baseline must not take the
+    publication of a finished run down with it.
     """
     from huggingface_hub import hf_hub_download
-    from huggingface_hub.errors import EntryNotFoundError
+    from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
 
-    last = None
+    last: Exception | None = None
     for path_in_repo in (name, f"baseline/{name}"):
         try:
             fetched = hf_hub_download(resume_repo, path_in_repo, repo_type="model")
-        except EntryNotFoundError as exc:
+        except (EntryNotFoundError, RepositoryNotFoundError) as exc:
             last = exc
+            continue
+        except Exception as exc:  # noqa: BLE001 - reported; the other path is tried
+            last = exc
+            print(
+                f"[baseline] {path_in_repo} could not be fetched ({type(exc).__name__}: "
+                f"{str(exc)[:200]}); trying the other location",
+                flush=True,
+            )
             continue
         shutil.copyfile(fetched, target)
         print(f"[baseline] fetched {path_in_repo} from the Hub", flush=True)
-        return
-    raise FileNotFoundError(
-        f"{name} is on the Hub neither at the root nor under baseline/: {last}"
+        return True
+    reason = f"{type(last).__name__}: {str(last)[:200]}" if last else "no error recorded"
+    print(
+        f"[baseline] {name} is not available on the Hub ({reason}); "
+        "publishing without it",
+        flush=True,
     )
+    return False
 
 
 def push_checkpoint(resume_repo: str, step: int, max_state_gib: float) -> bool:
     """Push the checkpoint and its step so a new runtime can continue.
 
-    Returns whether the Hub now holds the optimizer state. A push that fails
-    is reported and the run goes on: the checkpoint is still on the VM, and
-    the next chunk pushes again. A three-hour run on 2026-12-12 ended at its
-    fourth push with the org's private storage limit, which cost it everything
-    since its last push.
+    Returns whether the Hub now holds this checkpoint. A push that fails is
+    reported and the run goes on: the checkpoint is still on the VM, and the
+    next chunk pushes again. A three-hour run on 2026-12-12 ended at its fourth
+    push with the org's private storage limit, which cost it everything since
+    its last push.
+
+    The caller counts consecutive failures with ``push_streak``, so a Hub that
+    will not take anything is noticed rather than retried for hours.
     """
     from huggingface_hub import HfApi
 
     checkpoint = OUT / CHECKPOINT_NAME
     with_state = state_uploadable(checkpoint, max_state_gib)
     api = HfApi()
-    api.create_repo(resume_repo, private=True, exist_ok=True)
-    try:
+
+    def attempt() -> None:
+        # Both steps, in order, every time: creating the repo was outside the
+        # protected region, so a revoked token or a missing repo ended the
+        # run from the push.
+        api.create_repo(resume_repo, private=True, exist_ok=True)
         upload_checkpoint(api, resume_repo, checkpoint, step, with_state)
+
+    try:
+        attempt()
     except Exception as exc:  # noqa: BLE001 - the run matters more than the push
         print(
             f"[push] checkpoint at step {step} failed ({type(exc).__name__}: "
@@ -319,7 +346,7 @@ def push_checkpoint(resume_repo: str, step: int, max_state_gib: float) -> bool:
         )
         prune_superseded(resume_repo)
         try:
-            upload_checkpoint(api, resume_repo, checkpoint, step, with_state)
+            attempt()
         except Exception as again:  # noqa: BLE001 - same
             print(
                 f"[push] checkpoint at step {step} failed again "
@@ -338,7 +365,24 @@ def push_checkpoint(resume_repo: str, step: int, max_state_gib: float) -> bool:
     # optimizer state. Four of them filled the org's private storage on
     # 2026-12-12 and the fourth push failed with a 400.
     prune_superseded(resume_repo)
-    return with_state
+    return True
+
+
+PUSH_STREAK_LIMIT = 2
+
+
+def push_streak(previous: int, pushed: bool) -> tuple[int, bool]:
+    """Count failed pushes in a row. Return (the new count, whether to stop).
+
+    Two in a row end the run on purpose. One failure is a thing that happens;
+    two means the Hub is not taking anything, and nothing after that can be
+    made durable, so training on only grows what a reclaimed runtime takes.
+    The limit is the same evidence budget the relaunch loop uses.
+    """
+    if pushed:
+        return 0, False
+    count = previous + 1
+    return count, count >= PUSH_STREAK_LIMIT
 
 
 def upload_checkpoint(
@@ -495,6 +539,7 @@ def run(args: argparse.Namespace) -> int:
         push_mined(args.resume_repo, plan.mined_path)
 
     step = 0
+    push_failures = 0
     # A new runtime needs the negatives: from the Hub, or by mining again.
     missing_negatives = "train" in stages and not run_plan.mined_cache_complete(
         plan.mined_path, args.rows
@@ -563,7 +608,17 @@ def run(args: argparse.Namespace) -> int:
                 return 1
             step = reached
             seconds_per_step = elapsed / max(1, stop_after)
-            push_checkpoint(args.resume_repo, step, args.max_state_gib)
+            pushed = push_checkpoint(args.resume_repo, step, args.max_state_gib)
+            push_failures, stop_pushing = push_streak(push_failures, pushed)
+            if stop_pushing:
+                print(
+                    f"[push] {push_failures} checkpoints in a row could not be pushed. "
+                    "Nothing after the last pushed step can be made durable, so this "
+                    "run is ending on purpose instead of training on; it resumes from "
+                    "the last pushed step once the Hub takes a push again.",
+                    flush=True,
+                )
+                return 1
             resume_from = str(OUT / CHECKPOINT_NAME)
         record["stages"]["train_step"] = step
         print(f"[train] at step {step}/{plan.expected_steps}", flush=True)
@@ -618,17 +673,19 @@ def run(args: argparse.Namespace) -> int:
         # A run that skipped the baseline stage still publishes it. The
         # artifacts sit on the Hub beside the checkpoints, and a fresh runtime
         # that trained straight from the mined negatives has no local copy.
+        artifacts: list[pathlib.Path] = [receipt]
         for name in ("baseline-dev.json", "baseline-test.json"):
             target = OUT / name
-            if not target.is_file():
-                fetch_baseline(args.resume_repo, name, target)
-        for artifact in (
-            receipt,
-            OUT / "baseline-dev.json",
-            OUT / "baseline-test.json",
-            OUT / "trained-dev.json",
-            OUT / "trained-test.json",
-        ):
+            if target.is_file() or fetch_baseline(args.resume_repo, name, target):
+                artifacts.append(target)
+        # Only what this run produced. A stage that was left out leaves no
+        # file, and a finished run must not fail at publication for that.
+        artifacts += [
+            OUT / name
+            for name in ("trained-dev.json", "trained-test.json")
+            if (OUT / name).is_file()
+        ]
+        for artifact in artifacts:
             api.upload_file(
                 repo_id=args.push_repo,
                 repo_type="model",

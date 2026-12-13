@@ -72,6 +72,7 @@ def test_launch_command_carries_the_run_arguments():
         dataset_repo="RESMP-DEV/lfm3-embed-mix-v3",
         max_state_gib=4.0,
         mine_limit=0,
+        profile="auto",
     )
     command = module.launch_command(args, "embed-campaign-003")
     for flag, value in (
@@ -79,6 +80,7 @@ def test_launch_command_carries_the_run_arguments():
         ("--dataset-repo", "RESMP-DEV/lfm3-embed-mix-v3"),
         ("--max-state-gib", "4.0"),
         ("--mine-limit", "0"),
+        ("--profile", "auto"),
         ("--train-steps", "4000"),
         ("--rows", "128000"),
         ("--session", "embed-campaign-003"),
@@ -101,6 +103,7 @@ def test_launch_command_leaves_unset_options_to_the_driver():
         "[colab] outcome=allocation_refused http=412 accelerator=L4\n",
         "[colab] Backend returned HTTP 503 while allocating L4: ...\n",
         "[colab] Allocation refused (precondition failed). ...\n",
+        "[colab] Backend returned HTTP 412 while allocating L4.\n",
     ],
 )
 def test_a_refused_runtime_is_recognized(output):
@@ -127,6 +130,19 @@ def test_backoff_doubles_to_a_ceiling():
     assert delays[-1] == module.CEILING == max(delays)
 
 
+def test_backoff_survives_thousands_of_straight_refusals():
+    # FLOOR * 2**n overflows a float near n = 1024, which is about eleven days
+    # of waiting at the ceiling: exactly the unattended case this loop is for.
+    module = campaign()
+    for refusals in (0, 4, 1000, 1024, 5000, 10**9):
+        assert module.next_delay(refusals, jitter=lambda: 0.0) == (
+            module.FLOOR if refusals == 0 else module.CEILING
+        )
+
+
+PINNED = "c4c28b900261b79d91d19c91f5f23041c3cd26d2"
+
+
 class FakeSubprocess:
     def __init__(self, launches):
         self.launches = launches
@@ -134,6 +150,9 @@ class FakeSubprocess:
 
     def run(self, command, **_):
         self.commands.append(command)
+        if command[0] == "git":
+            # The loop pins the checkout's HEAD once, at start.
+            return types.SimpleNamespace(returncode=0, stdout=PINNED + "\n", stderr="")
         if "launch" in command:
             code, output = self.launches.pop(0)
             return types.SimpleNamespace(returncode=code, stdout=output, stderr="")
@@ -190,6 +209,66 @@ def test_a_refused_runtime_is_retried_and_the_run_goes_on(monkeypatch, tmp_path)
     ]
 
 
+def test_the_wait_grows_with_each_refusal_and_resets_after_a_start(monkeypatch, tmp_path):
+    sessions = {
+        "j1": {"exit": 1, "log": "[train] at step 800/4000\n"},
+        "j2": {"exit": 1, "log": "[train] at step 1600/4000\n"},
+        "j3": {"exit": 0, "log": "[train] at step 4000/4000\nRUN-DONE\n"},
+    }
+    module, _, sleeps, code = run_campaign(
+        monkeypatch,
+        tmp_path,
+        [
+            (1, "[colab] outcome=allocation_refused http=412 accelerator=L4\n"),
+            (1, "[colab] outcome=allocation_refused http=412 accelerator=L4\n"),
+            (0, "Detached job j1\n"),
+            (0, "[colab] outcome=capacity_wait accelerator=L4 http=503\n"),
+            (0, "Detached job j2\n"),
+            (0, "Detached job j3\n"),
+        ],
+        sessions,
+    )
+    assert code == 0
+    floors = [s for s in sleeps]
+    assert floors[0] >= module.FLOOR and floors[1] >= 2 * floors[0] / 1.25
+    # The refusal after a session that started waits one floor again, not a
+    # continuation of the earlier count.
+    assert module.FLOOR <= floors[2] <= module.FLOOR * 1.25
+
+
+def test_a_refusal_printed_with_a_zero_exit_is_still_retried(monkeypatch, tmp_path):
+    # Nothing started either way; the text is the evidence, not the exit code.
+    sessions = {"j1": {"exit": 0, "log": "[train] at step 4000/4000\nRUN-DONE\n"}}
+    _, fake, sleeps, code = run_campaign(
+        monkeypatch,
+        tmp_path,
+        [
+            (0, "[colab] outcome=allocation_refused http=412 accelerator=L4\n"),
+            (0, "Detached job j1\n"),
+        ],
+        sessions,
+    )
+    assert code == 0 and len(sleeps) == 1
+    assert len([c for c in fake.commands if "launch" in c]) == 2
+
+
+def test_refusals_are_journalled(monkeypatch, tmp_path):
+    run_campaign(
+        monkeypatch,
+        tmp_path,
+        [
+            (1, "[colab] outcome=allocation_refused http=412 accelerator=L4\n"),
+            (0, "Detached job j1\n"),
+        ],
+        {"j1": {"exit": 0, "log": "[train] at step 4000/4000\nRUN-DONE\n"}},
+    )
+    rows = [
+        json.loads(line) for line in (tmp_path / "embed-campaign.jsonl").read_text().splitlines()
+    ]
+    assert [r["event"] for r in rows] == ["refused", "finished"]
+    assert rows[0]["session"] == "embed-campaign-000" and rows[0]["job"] is None
+
+
 def test_a_launch_that_fails_for_another_reason_stops_the_loop(monkeypatch, tmp_path):
     _, fake, sleeps, code = run_campaign(
         monkeypatch, tmp_path, [(2, "usage: colab new ...\nerror: bad arguments\n")], {}
@@ -203,8 +282,7 @@ def test_each_session_is_journalled_with_its_launch_arguments(monkeypatch, tmp_p
     sessions = {"j1": {"exit": 0, "log": "[train] at step 4000/4000\nRUN-DONE\n"}}
     run_campaign(monkeypatch, tmp_path, [(0, "Detached job j1\n")], sessions)
     rows = [
-        json.loads(line)
-        for line in (tmp_path / "embed-campaign.jsonl").read_text().splitlines()
+        json.loads(line) for line in (tmp_path / "embed-campaign.jsonl").read_text().splitlines()
     ]
     assert len(rows) == 1
     assert rows[0]["session"] == "embed-campaign-000" and rows[0]["job"] == "j1"
@@ -229,6 +307,36 @@ def test_hub_step_retries_a_failed_read():
     assert len(calls) == 3 and len(slept) == 2
 
 
+def test_hub_step_survives_a_missing_binary_and_a_document_that_is_not_an_object():
+    module = campaign()
+
+    def no_binary(command, **_):
+        raise FileNotFoundError("No such file or directory: 'hf'")
+
+    assert module.hub_step("o/r", runner=no_binary, sleep=lambda s: None) == 0
+
+    def not_an_object(command, **_):
+        target = pathlib.Path(command[command.index("--local-dir") + 1])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "progress.json").write_text("[1, 2, 3]")
+        return types.SimpleNamespace(returncode=0)
+
+    assert module.hub_step("o/r", runner=not_an_object, sleep=lambda s: None) == 0
+
+
+def test_the_loop_pins_the_commit_and_dataset_once_and_forwards_them(monkeypatch, tmp_path):
+    # Left unset, every session would train whatever the checkout is at by
+    # then, and the driver's default dataset, while resuming a checkpoint
+    # trained on another one.
+    sessions = {"j1": {"exit": 0, "log": "[train] at step 4000/4000\nRUN-DONE\n"}}
+    _, fake, _, code = run_campaign(monkeypatch, tmp_path, [(0, "Detached job j1\n")], sessions)
+    assert code == 0
+    launches = [c for c in fake.commands if "launch" in c]
+    assert len(launches) == 1
+    assert launches[0][launches[0].index("--ref") + 1] == PINNED
+    assert launches[0][launches[0].index("--dataset-repo") + 1].count("/") == 1
+
+
 def test_hub_step_that_stays_unreadable_reads_as_zero():
     module = campaign()
 
@@ -246,12 +354,18 @@ class LimitReached(Exception):
 
 
 class FakeApi:
-    def __init__(self, failures):
+    def __init__(self, failures, file_failures=0, repo_failures=0):
         self.failures = failures
+        self.file_failures = file_failures
+        self.repo_failures = repo_failures
         self.folder_uploads = 0
         self.file_uploads = 0
+        self.repo_creates = 0
 
     def create_repo(self, *_args, **_kwargs):
+        self.repo_creates += 1
+        if self.repo_creates <= self.repo_failures:
+            raise LimitReached("401 Client Error: Unauthorized for url: huggingface.co")
         return None
 
     def upload_folder(self, **_kwargs):
@@ -264,6 +378,8 @@ class FakeApi:
 
     def upload_file(self, **_kwargs):
         self.file_uploads += 1
+        if self.file_uploads <= self.file_failures:
+            raise LimitReached("connection reset while sending progress.json")
         return None
 
 
@@ -273,9 +389,9 @@ def fake_hub(monkeypatch, api):
     monkeypatch.setitem(sys.modules, "huggingface_hub", module)
 
 
-def push_with(monkeypatch, tmp_path, failures):
+def push_with(monkeypatch, tmp_path, failures, **api_kwargs):
     module = driver()
-    api = FakeApi(failures)
+    api = FakeApi(failures, **api_kwargs)
     fake_hub(monkeypatch, api)
     prunes = []
     monkeypatch.setattr(module, "OUT", tmp_path)
@@ -303,6 +419,42 @@ def test_a_push_that_fails_twice_does_not_end_the_run(monkeypatch, tmp_path, cap
     assert api.folder_uploads == 2 and api.file_uploads == 0
 
 
+def test_a_failed_progress_upload_is_retried(monkeypatch, tmp_path):
+    # Weights went up, the small step record did not: the next runtime would
+    # read an older step beside newer weights.
+    module, api, _ = push_with(monkeypatch, tmp_path, failures=0, file_failures=1)
+    assert module.push_checkpoint("o/r", 360, 4.0) is True
+    assert api.folder_uploads == 2 and api.file_uploads == 2
+
+
+def test_a_progress_upload_that_fails_twice_is_reported_not_raised(monkeypatch, tmp_path):
+    module, api, _ = push_with(monkeypatch, tmp_path, failures=0, file_failures=2)
+    assert module.push_checkpoint("o/r", 360, 4.0) is False
+
+
+def test_a_repo_that_cannot_be_created_cannot_end_the_run(monkeypatch, tmp_path):
+    # It sat outside the protected region, so a revoked token or a missing
+    # repo ended the run from the push.
+    module, api, _ = push_with(monkeypatch, tmp_path, failures=0, repo_failures=2)
+    assert module.push_checkpoint("o/r", 360, 4.0) is False
+    assert api.repo_creates == 2 and api.folder_uploads == 0
+
+
+def test_a_clean_push_reports_success(monkeypatch, tmp_path):
+    module, _, _ = push_with(monkeypatch, tmp_path, failures=0)
+    assert module.push_checkpoint("o/r", 360, 4.0) is True
+
+
+def test_push_streak():
+    module = driver()
+    assert module.push_streak(0, True) == (0, False)
+    assert module.push_streak(3, True) == (0, False)
+    assert module.push_streak(0, False) == (1, False)
+    # Two in a row end the run: nothing further can be made durable.
+    assert module.push_streak(1, False) == (2, True)
+    assert module.PUSH_STREAK_LIMIT == 2
+
+
 def test_a_clean_push_prunes_once(monkeypatch, tmp_path):
     module, api, prunes = push_with(monkeypatch, tmp_path, failures=0)
     module.push_checkpoint("o/r", 360, 4.0)
@@ -313,11 +465,20 @@ class Missing(Exception):
     """Stands in for huggingface_hub.errors.EntryNotFoundError."""
 
 
+class MissingRepo(Exception):
+    """Stands in for huggingface_hub.errors.RepositoryNotFoundError."""
+
+
+class Flaky(Exception):
+    """A transient transport error."""
+
+
 def baseline_hub(monkeypatch, download):
     module = types.ModuleType("huggingface_hub")
     module.hf_hub_download = download
     errors = types.ModuleType("huggingface_hub.errors")
     errors.EntryNotFoundError = Missing
+    errors.RepositoryNotFoundError = MissingRepo
     module.errors = errors
     monkeypatch.setitem(sys.modules, "huggingface_hub", module)
     monkeypatch.setitem(sys.modules, "huggingface_hub.errors", errors)
@@ -355,12 +516,45 @@ def test_baseline_is_fetched_from_the_root_then_from_baseline(monkeypatch, tmp_p
     assert fetched == ["baseline-dev.json", "baseline/baseline-dev.json"]
 
 
-def test_baseline_missing_everywhere_is_an_error(monkeypatch, tmp_path):
+def test_a_baseline_missing_everywhere_is_left_out_not_raised(monkeypatch, tmp_path):
+    # This runs after training and evaluation. A baseline must not take the
+    # publication of a finished run down with it.
     baseline_hub(monkeypatch, None)
 
     def download(*_args, **_kwargs):
-        raise Missing("no")
+        raise MissingRepo("404")
 
     sys.modules["huggingface_hub"].hf_hub_download = download
-    with pytest.raises(FileNotFoundError, match="neither at the root nor under baseline"):
-        driver().fetch_baseline("o/r", "baseline-dev.json", tmp_path / "x.json")
+    target = tmp_path / "x.json"
+    assert driver().fetch_baseline("o/r", "baseline-dev.json", target) is False
+    assert not target.exists()
+
+
+def test_a_transient_error_on_the_root_falls_through_to_the_old_location(monkeypatch, tmp_path):
+    (tmp_path / "fresh.json").write_text("old copy")
+    tried = []
+
+    def download(repo, path_in_repo, repo_type="model"):
+        tried.append(path_in_repo)
+        if path_in_repo.startswith("baseline/"):
+            return str(tmp_path / "fresh.json")
+        raise Flaky("connection reset")
+
+    baseline_hub(monkeypatch, download)
+    target = tmp_path / "out" / "baseline-dev.json"
+    target.parent.mkdir()
+    assert driver().fetch_baseline("o/r", "baseline-dev.json", target) is True
+    assert tried == ["baseline-dev.json", "baseline/baseline-dev.json"]
+
+
+def test_publication_uploads_only_what_this_run_produced():
+    # A stage that was left out leaves no file; a finished run must not fail
+    # at publication for that.
+    text = DRIVER.read_text(encoding="utf-8")
+    body = text[
+        text.index("artifacts: list[pathlib.Path] = [receipt]") : text.index(
+            'print("[push] model and receipt ->"'
+        )
+    ]
+    assert "if target.is_file() or fetch_baseline(args.resume_repo, name, target)" in body
+    assert "if (OUT / name).is_file()" in body
