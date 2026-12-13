@@ -108,8 +108,7 @@ def test_coverage_names_targets_that_matched_no_module():
 
 def test_adapters_are_counted_by_target_name():
     class Tuner:
-        def __init__(self, layer_name):
-            self.layer_name = layer_name
+        pass
 
     named = [
         ("model.layers.0.mlp.w1", Tuner()),
