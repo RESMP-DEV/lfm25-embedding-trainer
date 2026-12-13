@@ -384,7 +384,7 @@ def add_lora(model, rank: int, backend: str, gradient_checkpointing: bool = Fals
             # Checkpointed blocks see inputs that do not require a gradient
             # unless the embedding output is marked; PEFT's adapters would
             # otherwise train nothing without an error.
-            model[0].auto_model.get_base_model().enable_input_require_grads()
+            model[0].auto_model.enable_input_require_grads()
     adapted = adapted_modules(model.named_modules(), BaseTunerLayer)
     unadapted = [name for name in targets if not adapted.get(name)]
     if unadapted:
