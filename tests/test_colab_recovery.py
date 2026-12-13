@@ -562,7 +562,7 @@ def test_baseline_is_fetched_from_the_root_then_from_baseline(monkeypatch, tmp_p
     baseline_hub(monkeypatch, download)
     target = tmp_path / "out" / "baseline-dev.json"
     target.parent.mkdir()
-    driver().fetch_baseline("o/r", "baseline-dev.json", target)
+    driver().fetch_baseline(("o/r",), "baseline-dev.json", target)
     assert target.read_text() == "new" and fetched == ["baseline-dev.json"]
 
     fetched.clear()
@@ -574,7 +574,7 @@ def test_baseline_is_fetched_from_the_root_then_from_baseline(monkeypatch, tmp_p
         raise Missing("not found")
 
     baseline_hub(monkeypatch, download_old)
-    driver().fetch_baseline("o/r", "baseline-dev.json", target)
+    driver().fetch_baseline(("o/r",), "baseline-dev.json", target)
     assert fetched == ["baseline-dev.json", "baseline/baseline-dev.json"]
 
 
@@ -588,7 +588,7 @@ def test_a_baseline_missing_everywhere_is_left_out_not_raised(monkeypatch, tmp_p
 
     sys.modules["huggingface_hub"].hf_hub_download = download
     target = tmp_path / "x.json"
-    assert driver().fetch_baseline("o/r", "baseline-dev.json", target) is False
+    assert driver().fetch_baseline(("o/r",), "baseline-dev.json", target) is False
     assert not target.exists()
 
 
@@ -610,7 +610,7 @@ def test_a_transient_error_on_the_root_is_retried_there_first(monkeypatch, tmp_p
     baseline_hub(monkeypatch, download)
     target = tmp_path / "out" / "baseline-dev.json"
     target.parent.mkdir()
-    assert driver().fetch_baseline("o/r", "baseline-dev.json", target) is True
+    assert driver().fetch_baseline(("o/r",), "baseline-dev.json", target) is True
     assert target.read_text() == "new"
     assert tried == ["baseline-dev.json", "baseline-dev.json"]
 
@@ -629,7 +629,7 @@ def test_a_transient_error_on_the_root_falls_through_to_the_old_location(monkeyp
     target = tmp_path / "out" / "baseline-dev.json"
     target.parent.mkdir()
     # The root is tried, retried once, and only then is the old location read.
-    assert driver().fetch_baseline("o/r", "baseline-dev.json", target) is True
+    assert driver().fetch_baseline(("o/r",), "baseline-dev.json", target) is True
     assert tried == ["baseline-dev.json", "baseline-dev.json", "baseline/baseline-dev.json"]
 
 
@@ -642,7 +642,8 @@ def test_publication_uploads_only_what_this_run_produced():
             'print("[push] model and receipt ->"'
         )
     ]
-    assert "if target.is_file() or fetch_baseline(args.resume_repo, name, target)" in body
+    assert "if target.is_file() or fetch_baseline(repos, name, target)" in body
+    assert "tuple(dict.fromkeys((args.push_repo, args.resume_repo)))" in body
     assert "if (OUT / name).is_file()" in body
 
 
@@ -766,3 +767,97 @@ class DelegateTest(unittest.TestCase):
         source = CAMPAIGN.read_text(encoding="utf-8")
         self.assertIn('"--legacy-loop"', source)
         self.assertIn("return legacy_main(args)", source)
+
+
+class SecondReviewTest(unittest.TestCase):
+    """Findings from the re-review of the recovery PR."""
+
+    def install(self, download):
+        module = types.ModuleType("huggingface_hub")
+        module.hf_hub_download = download
+        errors = types.ModuleType("huggingface_hub.errors")
+        errors.EntryNotFoundError = Missing
+        errors.RepositoryNotFoundError = MissingRepo
+        module.errors = errors
+        sys.modules["huggingface_hub"] = module
+        sys.modules["huggingface_hub.errors"] = errors
+
+    def test_a_copy_failure_is_a_failed_fetch_not_a_crash(self) -> None:
+        # A full VM disk after a good download must not take publication down.
+        import shutil as real_shutil
+        import tempfile as real_tempfile
+
+        out = pathlib.Path(real_tempfile.mkdtemp())
+        self.addCleanup(real_shutil.rmtree, out)
+        self.install(lambda *a, **k: out / "downloaded")
+        real_copy = real_shutil.copyfile
+
+        def failing_copy(src, dst):
+            raise OSError(28, "No space left on device")
+
+        try:
+            with unittest.mock.patch.object(real_shutil, "copyfile", failing_copy):
+                result = driver().fetch_baseline(("o/r",), "baseline-dev.json", out / "x.json")
+        finally:
+            real_shutil.copyfile = real_copy
+        self.assertFalse(result)
+        self.assertFalse((out / "x.json").exists())
+
+    def test_the_push_repo_is_looked_in_before_the_resume_repo(self) -> None:
+        # Publication targets the push repo; the two are the same only while
+        # both keep their defaults.
+        tried = []
+
+        def download(repo, path_in_repo, repo_type="model"):
+            tried.append((repo, path_in_repo))
+            raise Missing("not found")
+
+        self.install(download)
+        driver().fetch_baseline(("push", "resume"), "b.json", pathlib.Path("/nonexistent/x"))
+        self.assertEqual(
+            tried,
+            [
+                ("push", "b.json"),
+                ("resume", "b.json"),
+                ("push", "baseline/b.json"),
+                ("resume", "baseline/b.json"),
+            ],
+        )
+
+    def test_control_characters_in_a_value_cannot_add_keys_to_the_spec(self) -> None:
+        import tomllib
+
+        module = campaign()
+        self.assertEqual(module.toml_string('a"b'), '"a\\"b"')
+        self.assertEqual(module.toml_string("a\nb"), '"a\\nb"')
+        parsed = tomllib.loads("x = " + module.toml_string('evil\n[entry]\nscript = "x"'))
+        self.assertEqual(parsed, {"x": 'evil\n[entry]\nscript = "x"'})
+
+    def test_the_spec_file_name_does_not_depend_on_the_session_prefix(self) -> None:
+        source = CAMPAIGN.read_text(encoding="utf-8")
+        self.assertIn('pathlib.Path(tmp) / "campaign.toml"', source)
+        self.assertNotIn('f"{args.session_prefix}.toml"', source)
+
+    def test_a_missing_hub_token_stops_before_anything_runs(self) -> None:
+        import contextlib
+        import io
+
+        module = campaign()
+        err = io.StringIO()
+        calls = []
+
+        class Never:
+            def __call__(self, argv):
+                calls.append(argv)
+                raise AssertionError("ran a command")
+
+        with (
+            unittest.mock.patch.object(
+                module, "hub_token", lambda: pathlib.Path("/nonexistent/token")
+            ),
+            contextlib.redirect_stderr(err),
+        ):
+            code = module.main(CAMPAIGN_ARGS)
+        self.assertEqual(code, 2)
+        self.assertIn("no Hub token", err.getvalue())
+        self.assertEqual(calls, [])

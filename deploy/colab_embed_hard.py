@@ -269,12 +269,14 @@ def fetch_mined(resume_repo: str, mined_path: str) -> bool:
     return True
 
 
-def fetch_baseline(resume_repo: str, name: str, target: pathlib.Path) -> bool:
+def fetch_baseline(repos: tuple[str, ...], name: str, target: pathlib.Path) -> bool:
     """Copy one baseline file from the Hub, from where this script puts them.
 
-    Baselines are uploaded to the repo root (``path_in_repo=artifact.name``),
-    but they were only ever fetched from ``baseline/``, which older runs wrote.
-    So a fresh runtime read a stale copy, or found nothing.
+    Baselines are published to the root of the push repo
+    (``path_in_repo=artifact.name``), and older runs wrote them under
+    ``baseline/`` of the resume repo. So each repo's root is tried first, then
+    its ``baseline/``, and a transient failure is retried once where it
+    happened before the next place is read.
 
     Returns whether the file was fetched. A file that is missing, or that the
     Hub will not hand over just now, is reported and left out: this runs after
@@ -284,25 +286,27 @@ def fetch_baseline(resume_repo: str, name: str, target: pathlib.Path) -> bool:
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
 
+    places = [(repo, name) for repo in repos] + [(repo, f"baseline/{name}") for repo in repos]
     last: Exception | None = None
-    for path_in_repo in (name, f"baseline/{name}"):
+    for repo, path_in_repo in places:
         for _attempt in range(2):
             try:
-                fetched = hf_hub_download(resume_repo, path_in_repo, repo_type="model")
+                fetched = hf_hub_download(repo, path_in_repo, repo_type="model")
+                shutil.copyfile(fetched, target)
             except (EntryNotFoundError, RepositoryNotFoundError) as exc:
-                # It is not there. Try the other location.
+                # It is not there. Try the next place.
                 last = exc
                 break
-            except Exception as exc:  # noqa: BLE001 - transient; the same location is retried
+            except Exception as exc:  # noqa: BLE001 - transient; the same place is retried
                 last = exc
                 print(
-                    f"[baseline] {path_in_repo} could not be fetched ({type(exc).__name__}: "
-                    f"{str(exc)[:200]}); retrying it once before the other location",
+                    f"[baseline] {repo}/{path_in_repo} could not be fetched "
+                    f"({type(exc).__name__}: {str(exc)[:200]}); retrying it once "
+                    "before the next place",
                     flush=True,
                 )
                 continue
-            shutil.copyfile(fetched, target)
-            print(f"[baseline] fetched {path_in_repo} from the Hub", flush=True)
+            print(f"[baseline] fetched {repo}/{path_in_repo} from the Hub", flush=True)
             return True
     reason = f"{type(last).__name__}: {str(last)[:200]}" if last else "no error recorded"
     print(
@@ -678,7 +682,10 @@ def run(args: argparse.Namespace) -> int:
         artifacts: list[pathlib.Path] = [receipt]
         for name in ("baseline-dev.json", "baseline-test.json"):
             target = OUT / name
-            if target.is_file() or fetch_baseline(args.resume_repo, name, target):
+            # Published to the push repo, resumed from the resume repo: they
+            # are the same only while both keep their defaults.
+            repos = tuple(dict.fromkeys((args.push_repo, args.resume_repo)))
+            if target.is_file() or fetch_baseline(repos, name, target):
                 artifacts.append(target)
         # Only what this run produced. A stage that was left out leaves no
         # file, and a finished run must not fail at publication for that.

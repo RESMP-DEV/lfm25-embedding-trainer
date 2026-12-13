@@ -293,6 +293,10 @@ RUNNER = "colab-run"
 ARCHIVE_ON_VM = "embed-hard/repo.tar.gz"
 
 
+def hub_token() -> pathlib.Path:
+    return pathlib.Path.home() / ".cache" / "huggingface" / "token"
+
+
 def load_driver():
     """The driver as a module, for the one definition of the run's arguments."""
     import importlib.util
@@ -305,7 +309,10 @@ def load_driver():
 
 
 def toml_string(value) -> str:
-    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    """A TOML basic string. JSON's escaping is TOML's for basic strings, and it
+    covers control characters too: emitted literally, a newline in a value
+    would end the string and could add keys to the spec."""
+    return json.dumps(str(value), ensure_ascii=True)
 
 
 def spec_text(args: argparse.Namespace) -> str:
@@ -337,7 +344,7 @@ def spec_text(args: argparse.Namespace) -> str:
         push_repo=args.push_repo,
     )
     remote = driver.remote_command(values)
-    token = pathlib.Path.home() / ".cache" / "huggingface" / "token"
+    token = hub_token()
     lines = [
         "schema = 1",
         f"name = {toml_string(args.session_prefix)}",
@@ -415,6 +422,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.legacy_loop:
         return legacy_main(args)
+    if not hub_token().is_file():
+        # Without it the VM cannot read the checkpoint it is meant to resume
+        # or push the one it makes. Better to say so here than after a runtime
+        # has been allocated and a session has started.
+        print(
+            f"no Hub token at {hub_token()}: the run resumes from and pushes its "
+            "checkpoint to the Hub, so it cannot start without one.",
+            file=sys.stderr,
+        )
+        return 2
     # One loop for every Colab run: the runner owns allocate, upload, start,
     # wait, progress, relaunch and stop. This script only says what to run.
     runner = shutil.which(RUNNER)
@@ -427,7 +444,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 3
     with tempfile.TemporaryDirectory() as tmp:
-        path = pathlib.Path(tmp) / f"{args.session_prefix}.toml"
+        # A fixed name: the session prefix is the operator's, and a value with
+        # a slash or a dot-dot in it must not choose where the file lands.
+        path = pathlib.Path(tmp) / "campaign.toml"
         path.write_text(spec_text(args))
         print(f"[campaign] delegating to {RUNNER} ({path.name})", flush=True)
         # subprocess.call takes no `check`; it returns the command's exit code.
