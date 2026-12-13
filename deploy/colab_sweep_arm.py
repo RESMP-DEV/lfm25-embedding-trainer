@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tarfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 ROOT = pathlib.Path("/content")
 STAGED = ROOT / "embed-hard"
@@ -185,7 +185,7 @@ def main() -> int:
         "train_seconds_per_step": round(1 / final["train/steps_per_second"], 2)
         if final.get("train/steps_per_second")
         else None,
-        "recorded_at": datetime.now(datetime.UTC).isoformat(),
+        "recorded_at": datetime.now(timezone.utc).isoformat()  # noqa: UP017,
     }
     if proc.returncode:
         result["error"] = (proc.stderr or stdout)[-800:]

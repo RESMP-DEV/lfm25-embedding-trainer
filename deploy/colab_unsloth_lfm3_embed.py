@@ -34,7 +34,7 @@ import sys
 import tarfile
 import time
 import traceback
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 
 ROOT = pathlib.Path("/content")
 STAGED = ROOT / "embed-hard"
@@ -66,42 +66,41 @@ def versions() -> dict[str, str | None]:
     return {name: pip_version(name) for name in PANEL}
 
 
-def install(repo: pathlib.Path) -> dict:
+def install(repo: pathlib.Path, unsloth_ref: str) -> dict:
     python = sys.executable
     run([python, "-m", "pip", "install", "-q", "-e", f"{repo}[train]"])
     before = versions()
-    # Pin what the trainer already resolved so adding Unsloth cannot move it.
-    constraints = WORK / "constraints.txt"
-    constraints.write_text("".join(f"{name}=={value}\n" for name, value in before.items() if value))
-    companions = [
-        "wheel",
-        "packaging",
-        "numpy",
-        "tqdm",
-        "psutil",
-        "protobuf",
-        "sentencepiece",
-        "accelerate",
-        "huggingface_hub",
-        "hf_transfer",
-        "diffusers",
-    ]
-    installed = run(
-        [python, "-m", "pip", "install", "-q", "-c", constraints, *companions], check=False
+    # Unsloth goes in without dependencies, at the commit the LFM3 adaptation
+    # was written against. Its declared ceiling is transformers 5.18 and this
+    # stack is newer; resolving it normally also rewrites the whole VM. The
+    # import stage decides whether that Unsloth can run here.
+    without_deps = ["unsloth_zoo"]
+    run([python, "-m", "pip", "install", "-q", "--no-deps", "--upgrade", "unsloth_zoo"])
+    run(
+        [
+            python,
+            "-m",
+            "pip",
+            "install",
+            "-q",
+            "--no-deps",
+            f"unsloth @ git+https://github.com/unslothai/unsloth.git@{unsloth_ref}",
+        ],
+        check=False,
     )
-    without_deps: list[str] = []
-    for package in ("unsloth_zoo", "unsloth"):
-        done = run([python, "-m", "pip", "install", "-q", "-c", constraints, package], check=False)
-        if done.returncode:
-            run([python, "-m", "pip", "install", "-q", "--no-deps", package])
-            without_deps.append(package)
     after = versions()
     moved = {name: (before[name], after[name]) for name in PANEL if before[name] != after[name]}
     if moved.get("transformers") or moved.get("torch"):
         raise RuntimeError(f"installing Unsloth moved the pinned stack: {moved}")
     return stage(
         "install",
-        {"companions_rc": installed.returncode, "without_deps": without_deps, "versions": after},
+        {
+            "python": sys.version.split()[0],
+            "executable": sys.executable,
+            "unsloth_ref": unsloth_ref,
+            "without_deps": without_deps,
+            "versions": after,
+        },
     )
 
 
@@ -497,6 +496,12 @@ def parse_args(argv=None):
     parser.add_argument("--results-repo", default="RESMP-DEV/lfm3-embed-sweep")
     parser.add_argument("--wandb-group", default="lfm3-embed-unsloth-v1")
     parser.add_argument("--wandb-project", default="lfm3-embed-sweep")
+    parser.add_argument("--stages", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--unsloth-ref",
+        default="1e0539b1e7bb0f17edf530c863d20af26b2ce6b4",
+        help="unsloth commit to adapt; the default is the one the adaptation was written against",
+    )
     parser.add_argument(
         "--backend",
         choices=["auto", "unsloth", "sentence-transformers"],
@@ -514,7 +519,7 @@ def parse_args(argv=None):
 
 def write_result(out: pathlib.Path, payload: dict, args) -> None:
     payload = dict(payload)
-    payload["recorded_at"] = datetime.now(UTC).isoformat()
+    payload["recorded_at"] = datetime.now(timezone.utc).isoformat()  # noqa: UP017
     folder = out / "payload"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "result.json").write_text(
@@ -539,6 +544,15 @@ def write_result(out: pathlib.Path, payload: dict, args) -> None:
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    # The job runner's interpreter and ``sys.executable`` are not always the
+    # same Python on a Colab VM: the hand-rolled arm ran its trainer through
+    # ``sys.executable`` on a Python that has ``datetime.UTC`` and then crashed
+    # in its own process, which did not. Packages are installed for
+    # ``sys.executable``, so the stages run there too, and imports stay honest.
+    if not args.stages and sys.executable and pathlib.Path(sys.executable).is_file():
+        return subprocess.run(
+            [sys.executable, __file__, *(sys.argv[1:] if argv is None else argv), "--stages"]
+        ).returncode
     out = WORK / args.arm
     out.mkdir(parents=True, exist_ok=True)
     for staged in ("hf_token", "wandb_key", "repo.tar.gz"):
@@ -551,10 +565,13 @@ def main(argv=None) -> int:
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     with tarfile.open(STAGED / "repo.tar.gz") as archive:
         archive.extractall(ROOT / "repo")
+    # Import the trainer from the extracted source: an editable install was
+    # present in one VM session and not importable in the next.
+    sys.path.insert(0, str(ROOT / "repo" / "src"))
     started = time.monotonic()
     result: dict = {"arm": args.arm, "group": args.wandb_group, "rc": 1}
     try:
-        result["install"] = install(ROOT / "repo")
+        result["install"] = install(ROOT / "repo", args.unsloth_ref)
         packaged = package_base(ROOT / "repo")
         backend = choose_backend(args.backend)
         try:

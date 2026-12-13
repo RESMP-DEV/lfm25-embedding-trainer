@@ -98,7 +98,13 @@ def test_the_recipe_keeps_the_pinned_stack_and_uses_the_trainer_for_logging_and_
     # The docstring names the notebook's pin to explain why it is not used.
     source = SCRIPT.read_text(encoding="utf-8").split('"""', 2)[2]
     assert "4.57.6" not in source
-    assert '"-c", constraints' in source
+    # One run resolved Unsloth normally and rewrote the VM: protobuf 3.20.3 and
+    # an Unsloth from March 2025. It goes in without dependencies, pinned.
+    assert '"--no-deps"' in source
+    assert "git+https://github.com/unslothai/unsloth.git@" in source
+    assert "constraints" not in source and "companions" not in source
+    # The trainer is imported from the extracted source, not from an editable install.
+    assert 'sys.path.insert(0, str(ROOT / "repo" / "src"))' in source
     assert "report_to=[" in source and '"wandb"' in source
     assert "resume_from_checkpoint=True" in source
     assert "load_best_model_at_end=True" in source
@@ -109,6 +115,9 @@ def test_the_recipe_keeps_the_pinned_stack_and_uses_the_trainer_for_logging_and_
     assert '"backend": backend' in source
     # ST 5.x's MultipleNegativesRankingLoss has no symmetric argument.
     assert "MultipleNegativesRankingLoss(model, scale=20.0)" in source
+    # The hand-rolled arm lost 150 trained steps to datetime.UTC on the VM.
+    assert "datetime.now(datetime.UTC)" not in source
+    assert "from datetime import UTC" not in source
     assert "pooling_mode_lasttoken" in (
         pathlib.Path(__file__).resolve().parents[1] / "scripts/package_lfm3_st.py"
     ).read_text(encoding="utf-8")
