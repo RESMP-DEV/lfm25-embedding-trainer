@@ -88,8 +88,14 @@ def hub_step(resume_repo: str, attempts: int = 3, runner=None, sleep=time.sleep)
                 target = pathlib.Path(tmp)
                 done = runner(
                     [
-                        "hf", "download", resume_repo, "progress.json",
-                        "--repo-type", "model", "--local-dir", str(target),
+                        "hf",
+                        "download",
+                        resume_repo,
+                        "progress.json",
+                        "--repo-type",
+                        "model",
+                        "--local-dir",
+                        str(target),
                     ],
                     capture_output=True,
                     text=True,
@@ -144,16 +150,26 @@ def launch_command(args: argparse.Namespace, session: str) -> list[str]:
         sys.executable,
         str(DRIVER),
         "launch",
-        "--gpu", args.gpu,
-        "--session", session,
-        "--rows", str(args.rows),
-        "--train-steps", str(args.until_step),
-        "--chunk-steps", str(args.chunk_steps),
-        "--max-minutes", str(args.max_minutes),
-        "--stages", "train,eval",
-        "--eval-rows", str(args.eval_rows),
-        "--resume-repo", args.resume_repo,
-        "--push-repo", args.push_repo,
+        "--gpu",
+        args.gpu,
+        "--session",
+        session,
+        "--rows",
+        str(args.rows),
+        "--train-steps",
+        str(args.until_step),
+        "--chunk-steps",
+        str(args.chunk_steps),
+        "--max-minutes",
+        str(args.max_minutes),
+        "--stages",
+        "train,eval",
+        "--eval-rows",
+        str(args.eval_rows),
+        "--resume-repo",
+        args.resume_repo,
+        "--push-repo",
+        args.push_repo,
     ]
     for flag, value in (
         ("--ref", args.ref),
@@ -167,8 +183,33 @@ def launch_command(args: argparse.Namespace, session: str) -> list[str]:
     return command
 
 
+def allocation_output(output: str) -> str:
+    """Only the ``colab new`` step's own output, from a driver launch.
+
+    The driver prints each command it runs on a line starting with ``+ ``. A
+    launch that fails later, at an upload or at the start, prints its own 5xx
+    too, and that is not a statement about capacity. Everything from the
+    ``colab new`` line up to the next command line is the allocation's.
+    """
+    lines = (output or "").splitlines()
+    start = next(
+        (i for i, line in enumerate(lines) if line.startswith("+ ") and " new " in line),
+        None,
+    )
+    if start is None:
+        # The driver never got as far as printing the command, so there is
+        # no later step whose output could be mistaken for this one's.
+        return output or ""
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("+ ")), len(lines))
+    return "\n".join(lines[start:end])
+
+
 def is_allocation_refusal(output: str) -> bool:
-    return REFUSAL.search(output or "") is not None
+    own = allocation_output(output)
+    if "Session READY" in own:
+        # It was allocated; whatever failed, it was not the allocation.
+        return False
+    return REFUSAL.search(own) is not None
 
 
 def next_delay(refusals: int, jitter=random.random) -> float:
@@ -182,7 +223,7 @@ def next_delay(refusals: int, jitter=random.random) -> float:
     # The exponent is capped before it is used: FLOOR * 2**refusals overflows
     # a float after about a thousand straight refusals, and the ceiling is
     # reached long before that.
-    base = min(FLOOR * 2**min(refusals, 8), CEILING)
+    base = min(FLOOR * 2 ** min(refusals, 8), CEILING)
     return base * (1 + 0.25 * jitter())
 
 
@@ -289,12 +330,16 @@ def main(argv: list[str] | None = None) -> int:
                 delay = next_delay(refusals)
                 refusals += 1
                 print(
-                    f"[campaign] session {session} was refused a runtime; "
-                    f"retrying in {delay:.0f}s",
+                    f"[campaign] session {session} was refused a runtime; retrying in {delay:.0f}s",
                     flush=True,
                 )
                 journal(
-                    args.session_prefix, session, None, launched.returncode, None, command,
+                    args.session_prefix,
+                    session,
+                    None,
+                    launched.returncode,
+                    None,
+                    command,
                     event="refused",
                 )
                 time.sleep(delay)
@@ -321,8 +366,7 @@ def main(argv: list[str] | None = None) -> int:
         # continues the run and only one that stood still ends it.
         if step <= last:
             print(
-                f"[campaign] stopping: the session exited {code} at step {step} "
-                f"after {last}",
+                f"[campaign] stopping: the session exited {code} at step {step} after {last}",
                 flush=True,
             )
             return 1

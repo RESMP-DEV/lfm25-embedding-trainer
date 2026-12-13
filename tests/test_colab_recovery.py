@@ -269,6 +269,38 @@ def test_refusals_are_journalled(monkeypatch, tmp_path):
     assert rows[0]["session"] == "embed-campaign-000" and rows[0]["job"] is None
 
 
+def test_a_server_error_from_a_later_step_is_not_a_capacity_refusal(monkeypatch, tmp_path):
+    # The launch's output holds every step it ran. A 5xx from an upload or
+    # from the start is not a statement about capacity, and reading it as one
+    # would retry a dead launch every quarter hour forever.
+    later = (
+        "+ colab new --gpu L4 -s embed-campaign-000\n"
+        "[colab] Creating session 'embed-campaign-000'...\n"
+        "[colab] Session READY.\n"
+        "+ colab upload /tmp/a.tar.gz embed-hard/repo.tar.gz -s embed-campaign-000\n"
+        "[colab] Upload failed: Backend returned HTTP 503 while uploading\n"
+    )
+    _, fake, sleeps, code = run_campaign(monkeypatch, tmp_path, [(1, later)], {})
+    assert (code, sleeps) == (1, [])
+    assert len([c for c in fake.commands if "launch" in c]) == 1
+
+
+def test_only_the_allocation_step_is_judged():
+    module = campaign()
+    launch = (
+        "+ colab new --gpu L4 -s s\n"
+        "[colab] outcome=allocation_refused http=412 accelerator=L4\n"
+        "+ colab upload x y\n"
+    )
+    assert module.is_allocation_refusal(launch)
+    later = (
+        "+ colab new --gpu L4 -s s\n[colab] Session READY.\n"
+        "+ colab upload x y\n[colab] Upload failed: Backend returned HTTP 503\n"
+    )
+    assert not module.is_allocation_refusal(later)
+    assert module.is_allocation_refusal("[colab] outcome=capacity_wait accelerator=L4")
+
+
 def test_a_launch_that_fails_for_another_reason_stops_the_loop(monkeypatch, tmp_path):
     _, fake, sleeps, code = run_campaign(
         monkeypatch, tmp_path, [(2, "usage: colab new ...\nerror: bad arguments\n")], {}
