@@ -269,10 +269,39 @@ def fetch_mined(resume_repo: str, mined_path: str) -> bool:
     return True
 
 
+def fetch_baseline(resume_repo: str, name: str, target: pathlib.Path) -> None:
+    """Copy one baseline file from the Hub, from where this script puts them.
+
+    Baselines are uploaded to the repo root (``path_in_repo=artifact.name``),
+    but they were only ever fetched from ``baseline/``, which older runs wrote.
+    So a fresh runtime read a stale copy, or found nothing.
+    """
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import EntryNotFoundError
+
+    last = None
+    for path_in_repo in (name, f"baseline/{name}"):
+        try:
+            fetched = hf_hub_download(resume_repo, path_in_repo, repo_type="model")
+        except EntryNotFoundError as exc:
+            last = exc
+            continue
+        shutil.copyfile(fetched, target)
+        print(f"[baseline] fetched {path_in_repo} from the Hub", flush=True)
+        return
+    raise FileNotFoundError(
+        f"{name} is on the Hub neither at the root nor under baseline/: {last}"
+    )
+
+
 def push_checkpoint(resume_repo: str, step: int, max_state_gib: float) -> bool:
     """Push the checkpoint and its step so a new runtime can continue.
 
-    Returns whether the optimizer state went with it.
+    Returns whether the Hub now holds the optimizer state. A push that fails
+    is reported and the run goes on: the checkpoint is still on the VM, and
+    the next chunk pushes again. A three-hour run on 2026-12-12 ended at its
+    fourth push with the org's private storage limit, which cost it everything
+    since its last push.
     """
     from huggingface_hub import HfApi
 
@@ -280,6 +309,42 @@ def push_checkpoint(resume_repo: str, step: int, max_state_gib: float) -> bool:
     with_state = state_uploadable(checkpoint, max_state_gib)
     api = HfApi()
     api.create_repo(resume_repo, private=True, exist_ok=True)
+    try:
+        upload_checkpoint(api, resume_repo, checkpoint, step, with_state)
+    except Exception as exc:  # noqa: BLE001 - the run matters more than the push
+        print(
+            f"[push] checkpoint at step {step} failed ({type(exc).__name__}: "
+            f"{str(exc)[:300]}); freeing superseded objects and retrying once",
+            flush=True,
+        )
+        prune_superseded(resume_repo)
+        try:
+            upload_checkpoint(api, resume_repo, checkpoint, step, with_state)
+        except Exception as again:  # noqa: BLE001 - same
+            print(
+                f"[push] checkpoint at step {step} failed again "
+                f"({type(again).__name__}: {str(again)[:300]}). It is on the VM only; "
+                "training continues and the next chunk pushes again. If this "
+                "runtime is lost, the run resumes from the last pushed step.",
+                flush=True,
+            )
+            return False
+    print(
+        f"[push] checkpoint at step {step} -> {resume_repo} "
+        f"(optimizer state {'included' if with_state else 'left on the VM: too large'})",
+        flush=True,
+    )
+    # Every checkpoint commit stores another full copy of the weights and the
+    # optimizer state. Four of them filled the org's private storage on
+    # 2026-12-12 and the fourth push failed with a 400.
+    prune_superseded(resume_repo)
+    return with_state
+
+
+def upload_checkpoint(
+    api, resume_repo: str, checkpoint: pathlib.Path, step: int, with_state: bool
+) -> None:
+    """Upload the checkpoint folder and then its step record."""
     api.upload_folder(
         repo_id=resume_repo,
         repo_type="model",
@@ -298,16 +363,6 @@ def push_checkpoint(resume_repo: str, step: int, max_state_gib: float) -> bool:
             path_in_repo="progress.json",
             commit_message=f"progress at step {step}",
         )
-    print(
-        f"[push] checkpoint at step {step} -> {resume_repo} "
-        f"(optimizer state {'included' if with_state else 'left on the VM: too large'})",
-        flush=True,
-    )
-    # Every checkpoint commit stores another full copy of the weights and the
-    # optimizer state. Four of them filled the org's private storage on
-    # 2026-12-12 and the fourth push failed with a 400.
-    prune_superseded(resume_repo)
-    return with_state
 
 
 def prune_supported() -> bool:
@@ -563,16 +618,10 @@ def run(args: argparse.Namespace) -> int:
         # A run that skipped the baseline stage still publishes it. The
         # artifacts sit on the Hub beside the checkpoints, and a fresh runtime
         # that trained straight from the mined negatives has no local copy.
-        from huggingface_hub import hf_hub_download
-
         for name in ("baseline-dev.json", "baseline-test.json"):
             target = OUT / name
             if not target.is_file():
-                fetched = hf_hub_download(
-                    args.resume_repo, f"baseline/{name}", repo_type="model"
-                )
-                shutil.copyfile(fetched, target)
-                print(f"[baseline] fetched {name} from the Hub", flush=True)
+                fetch_baseline(args.resume_repo, name, target)
         for artifact in (
             receipt,
             OUT / "baseline-dev.json",
