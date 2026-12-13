@@ -430,9 +430,8 @@ def main(argv: list[str] | None = None) -> int:
         path = pathlib.Path(tmp) / f"{args.session_prefix}.toml"
         path.write_text(spec_text(args))
         print(f"[campaign] delegating to {RUNNER} ({path.name})", flush=True)
-        return subprocess.call(
-            [runner, "run", str(path), "--poll", str(args.poll_seconds)], check=False
-        )
+        # subprocess.call takes no `check`; it returns the command's exit code.
+        return subprocess.call([runner, "run", str(path), "--poll", str(args.poll_seconds)])
 
 
 def legacy_main(args: argparse.Namespace) -> int:

@@ -169,7 +169,8 @@ class FakeSubprocess:
             return types.SimpleNamespace(returncode=code, stdout=output, stderr="")
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    call = run
+    def call(self, argv):
+        return self.run(argv).returncode
 
 
 def run_campaign(monkeypatch, tmp_path, launches, sessions):
@@ -686,7 +687,9 @@ class DelegateTest(unittest.TestCase):
             def run(self, *args, **kwargs):
                 return real.run(*args, **kwargs)
 
-            def call(self, argv, check=None):
+            # The real signature: subprocess.call takes no `check`, and a
+            # fake that accepted one hid a TypeError until a live launch.
+            def call(self, argv):
                 calls.append(argv)
                 specs.append(pathlib.Path(argv[2]).read_text())
                 return 7
