@@ -592,6 +592,29 @@ def test_a_baseline_missing_everywhere_is_left_out_not_raised(monkeypatch, tmp_p
     assert not target.exists()
 
 
+def test_a_transient_error_on_the_root_is_retried_there_first(monkeypatch, tmp_path):
+    # The other location holds what an older run wrote, so a network blip on
+    # the root must not quietly publish a stale copy.
+    (tmp_path / "fresh.json").write_text("new")
+    (tmp_path / "old.json").write_text("old")
+    tried = []
+
+    def download(repo, path_in_repo, repo_type="model"):
+        tried.append(path_in_repo)
+        if path_in_repo == "baseline-dev.json":
+            if len([t for t in tried if t == path_in_repo]) == 1:
+                raise Flaky("connection reset")
+            return str(tmp_path / "fresh.json")
+        return str(tmp_path / "old.json")
+
+    baseline_hub(monkeypatch, download)
+    target = tmp_path / "out" / "baseline-dev.json"
+    target.parent.mkdir()
+    assert driver().fetch_baseline("o/r", "baseline-dev.json", target) is True
+    assert target.read_text() == "new"
+    assert tried == ["baseline-dev.json", "baseline-dev.json"]
+
+
 def test_a_transient_error_on_the_root_falls_through_to_the_old_location(monkeypatch, tmp_path):
     (tmp_path / "fresh.json").write_text("old copy")
     tried = []

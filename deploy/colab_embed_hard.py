@@ -286,22 +286,24 @@ def fetch_baseline(resume_repo: str, name: str, target: pathlib.Path) -> bool:
 
     last: Exception | None = None
     for path_in_repo in (name, f"baseline/{name}"):
-        try:
-            fetched = hf_hub_download(resume_repo, path_in_repo, repo_type="model")
-        except (EntryNotFoundError, RepositoryNotFoundError) as exc:
-            last = exc
-            continue
-        except Exception as exc:  # noqa: BLE001 - reported; the other path is tried
-            last = exc
-            print(
-                f"[baseline] {path_in_repo} could not be fetched ({type(exc).__name__}: "
-                f"{str(exc)[:200]}); trying the other location",
-                flush=True,
-            )
-            continue
-        shutil.copyfile(fetched, target)
-        print(f"[baseline] fetched {path_in_repo} from the Hub", flush=True)
-        return True
+        for attempt in range(2):
+            try:
+                fetched = hf_hub_download(resume_repo, path_in_repo, repo_type="model")
+            except (EntryNotFoundError, RepositoryNotFoundError) as exc:
+                # It is not there. Try the other location.
+                last = exc
+                break
+            except Exception as exc:  # noqa: BLE001 - transient; the same location is retried
+                last = exc
+                print(
+                    f"[baseline] {path_in_repo} could not be fetched ({type(exc).__name__}: "
+                    f"{str(exc)[:200]}); retrying it once before the other location",
+                    flush=True,
+                )
+                continue
+            shutil.copyfile(fetched, target)
+            print(f"[baseline] fetched {path_in_repo} from the Hub", flush=True)
+            return True
     reason = f"{type(last).__name__}: {str(last)[:200]}" if last else "no error recorded"
     print(
         f"[baseline] {name} is not available on the Hub ({reason}); "
