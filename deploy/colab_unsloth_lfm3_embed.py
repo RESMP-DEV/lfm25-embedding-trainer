@@ -74,8 +74,10 @@ def install(repo: pathlib.Path, unsloth_ref: str) -> dict:
     # was written against. Its declared ceiling is transformers 5.18 and this
     # stack is newer; resolving it normally also rewrites the whole VM. The
     # import stage decides whether that Unsloth can run here.
-    without_deps = ["unsloth_zoo"]
+    # trl is Unsloth's own ceiling; the trainer's stack does not carry it.
+    without_deps = ["unsloth_zoo", "trl==1.20.0"]
     run([python, "-m", "pip", "install", "-q", "--no-deps", "--upgrade", "unsloth_zoo"])
+    run([python, "-m", "pip", "install", "-q", "--no-deps", "trl==1.20.0"], check=False)
     run(
         [
             python,
@@ -233,35 +235,43 @@ def package_base(repo: pathlib.Path) -> pathlib.Path:
     return packaged
 
 
+PROBE = """
+import json, sys
+import unsloth  # patches transformers on import
+from unsloth.models import llama
+from lfm25_embedding_trainer.unsloth_lfm3 import adapt_unsloth
+print("PROBE " + json.dumps(adapt_unsloth(llama)))
+"""
+
+
 def choose_backend(preferred: str) -> str:
     """``unsloth`` when it imports and accepts the LFM3 adaptation, else ``sentence-transformers``.
 
-    Unsloth declares support up to transformers 5.18 and LFM3 needs a newer
-    stack. The recipe is the same on both backends: LoRA on the LFM3
-    projections, then the Sentence Transformers trainer.
+    The probe runs in a child process. ``import unsloth`` patches
+    ``transformers.Trainer`` before it finishes, so an import that fails
+    halfway leaves a patch whose helper is never defined; one run lost its
+    fallback to exactly that. The recipe is the same on both backends: LoRA on
+    the LFM3 projections, then the Sentence Transformers trainer.
     """
-    from lfm25_embedding_trainer.unsloth_lfm3 import adapt_unsloth
-
     if preferred == "sentence-transformers":
         return preferred
-    try:
-        import unsloth  # noqa: F401
-        from unsloth.models import llama
-
-        report = adapt_unsloth(llama)
-    except Exception as error:  # any failure here means Unsloth cannot load this stack
-        if preferred == "unsloth":
-            raise
-        stage(
-            "backend",
-            {
-                "backend": "sentence-transformers",
-                "unsloth_unavailable": f"{type(error).__name__}: {error}",
-            },
-        )
-        return "sentence-transformers"
-    stage("backend", {"backend": "unsloth", "adaptation": report})
-    return "unsloth"
+    probe = subprocess.run([sys.executable, "-c", PROBE], capture_output=True, text=True)
+    line = next((item for item in probe.stdout.splitlines() if item.startswith("PROBE ")), "")
+    if probe.returncode == 0 and line:
+        stage("backend", {"backend": "unsloth", "adaptation": json.loads(line[6:])})
+        return "unsloth"
+    if preferred == "unsloth":
+        raise RuntimeError(f"Unsloth did not load: {probe.stderr[-600:]}")
+    reason = next(
+        (
+            item
+            for item in reversed(probe.stderr.splitlines())
+            if item.strip() and "Warning" not in item
+        ),
+        probe.stderr[-300:],
+    )
+    stage("backend", {"backend": "sentence-transformers", "unsloth_unavailable": reason[-400:]})
+    return "sentence-transformers"
 
 
 def load(packaged: pathlib.Path, max_length: int, backend: str, use_kernels: bool):
@@ -542,6 +552,26 @@ def write_result(out: pathlib.Path, payload: dict, args) -> None:
         print(f"RESULT-PUSH-FAILED {type(error).__name__}: {error}", flush=True)
 
 
+def retry_without_unsloth(args, code: int) -> int:
+    """Run the recipe again on sentence-transformers when the Unsloth backend failed.
+
+    The failed run keeps its own result as the record of why Unsloth did not
+    work on this stack; the retry writes beside it under a ``-st`` arm.
+    """
+    result = WORK / args.arm / "payload" / "result.json"
+    try:
+        backend = json.loads(result.read_text(encoding="utf-8")).get("backend")
+    except (OSError, ValueError):
+        backend = None
+    if args.backend != "auto" or backend != "unsloth":
+        return code
+    stage("retry", {"backend": "sentence-transformers", "after": args.arm})
+    retried = [arg.replace(f"--arm={args.arm}", f"--arm={args.arm}-st") for arg in sys.argv[1:]]
+    return subprocess.run(
+        [sys.executable, __file__, *retried, "--backend", "sentence-transformers", "--stages"]
+    ).returncode
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
     # The job runner's interpreter and ``sys.executable`` are not always the
@@ -550,6 +580,10 @@ def main(argv=None) -> int:
     # in its own process, which did not. Packages are installed for
     # ``sys.executable``, so the stages run there too, and imports stay honest.
     if not args.stages and sys.executable and pathlib.Path(sys.executable).is_file():
+        code = subprocess.run(
+            [sys.executable, __file__, *(sys.argv[1:] if argv is None else argv), "--stages"]
+        ).returncode
+        return retry_without_unsloth(args, code) if code else code
         return subprocess.run(
             [sys.executable, __file__, *(sys.argv[1:] if argv is None else argv), "--stages"]
         ).returncode
@@ -590,6 +624,7 @@ def main(argv=None) -> int:
             model = load(packaged, args.max_length, backend, args.use_kernels)
         model = add_lora(model, args.lora_r, backend)
         result["lora_r"] = args.lora_r
+        result["backend"] = backend
         train_set, evaluation_set, validation = stage_datasets(args, out)
         result.update(train(model, args, out, train_set, evaluation_set, validation))
         result["rc"] = 0
