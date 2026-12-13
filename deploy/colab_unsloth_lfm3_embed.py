@@ -265,7 +265,10 @@ def choose_backend(preferred: str) -> str:
     return "unsloth"
 
 
-def load(packaged: pathlib.Path, max_length: int, backend: str):
+def load(packaged: pathlib.Path, max_length: int, backend: str, use_kernels: bool):
+    # The trainer loads LFM3 with use_kernels=False; transformers 5.26 defaults
+    # it to True and tries to fetch a kernel. Passing it keeps runs comparable.
+    model_args = {"use_kernels": use_kernels}
     if backend == "unsloth":
         from unsloth import FastSentenceTransformer
 
@@ -275,11 +278,12 @@ def load(packaged: pathlib.Path, max_length: int, backend: str):
             load_in_16bit=True,
             full_finetuning=False,
             trust_remote_code=False,
+            model_args=model_args,
         )
     else:
         from sentence_transformers import SentenceTransformer
 
-        model = SentenceTransformer(str(packaged), trust_remote_code=False)
+        model = SentenceTransformer(str(packaged), trust_remote_code=False, model_args=model_args)
         model.max_seq_length = max_length
     transformer = model[0].auto_model
     stage(
@@ -291,6 +295,7 @@ def load(packaged: pathlib.Path, max_length: int, backend: str):
             "pooling": model[1].get_config_dict() if hasattr(model[1], "get_config_dict") else None,
             "prompts": sorted(getattr(model, "prompts", {}) or {}),
             "max_seq_length": model.max_seq_length,
+            "use_kernels": use_kernels,
         },
     )
     return model
@@ -473,10 +478,17 @@ def parse_args(argv=None):
     parser.add_argument("--max-negatives", type=int, default=3)
     parser.add_argument("--lr", type=float, default=1.224e-4)
     parser.add_argument("--max-length", type=int, default=512)
-    parser.add_argument("--steps", type=int, default=12)
-    parser.add_argument("--validate-every", type=int, default=6)
-    parser.add_argument("--validation-rows", type=int, default=500)
-    parser.add_argument("--eval-rows", type=int, default=64)
+    parser.add_argument("--steps", type=int, default=8)
+    parser.add_argument("--validate-every", type=int, default=8)
+    # The same stride-sampled 2,000-row dev slice the hand-rolled arms score.
+    parser.add_argument("--validation-rows", type=int, default=2000)
+    parser.add_argument("--eval-rows", type=int, default=32)
+    parser.add_argument(
+        "--use-kernels",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="let transformers fetch LFM3's kernels; off matches the trainer",
+    )
     parser.add_argument("--dataset-repo", default="RESMP-DEV/lfm3-embed-mix-v3")
     parser.add_argument("--resume-repo", default="RESMP-DEV/LFM3-1.7B-Embed-colab")
     parser.add_argument("--results-repo", default="RESMP-DEV/lfm3-embed-sweep")
@@ -542,7 +554,20 @@ def main(argv=None) -> int:
         result["install"] = install(ROOT / "repo")
         packaged = package_base(ROOT / "repo")
         backend = choose_backend(args.backend)
-        model = load(packaged, args.max_length, backend)
+        try:
+            model = load(packaged, args.max_length, backend, args.use_kernels)
+        except Exception as error:
+            if args.backend != "auto":
+                raise
+            stage(
+                "backend",
+                {
+                    "backend": "sentence-transformers",
+                    "unsloth_load_failed": f"{type(error).__name__}: {error}",
+                },
+            )
+            backend = "sentence-transformers"
+            model = load(packaged, args.max_length, backend, args.use_kernels)
         model = add_lora(model, args.lora_r, backend)
         result["lora_r"] = args.lora_r
         train_set, evaluation_set, validation = stage_datasets(args, out)
