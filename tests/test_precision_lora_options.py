@@ -108,7 +108,8 @@ def test_the_negative_cap_keeps_the_first_n_per_row(tmp_path: pathlib.Path):
 
 def test_an_adapter_model_cannot_be_saved_unmerged():
     encoder = object.__new__(modeling.EmbeddingEncoder)
-    encoder.model = [SimpleNamespace(auto_model=type("PeftModel", (), {})())]
+    # PEFT names the wrapper after the task; the guard must accept those names.
+    encoder.model = [SimpleNamespace(auto_model=type("PeftModelForFeatureExtraction", (), {})())]
     with pytest.raises(ValueError, match="merge_lora"):
         encoder.save(pathlib.Path("unused"))
 

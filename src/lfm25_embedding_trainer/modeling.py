@@ -600,13 +600,16 @@ class EmbeddingEncoder:
     def merge_lora(self) -> None:
         """Fold the adapters into the base weights so the model saves plain."""
         module = self.model[0].auto_model
-        if type(module).__name__ != "PeftModel":
+        # PEFT names the wrapper after the task, e.g. PeftModelForFeatureExtraction.
+        if not type(module).__name__.startswith("PeftModel") or not hasattr(
+            module, "merge_and_unload"
+        ):
             raise ValueError("merge_lora called on a model without LoRA adapters")
         self.model[0].auto_model = module.merge_and_unload()
 
     def save(self, directory: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
-        if type(self.model[0].auto_model).__name__ == "PeftModel":
+        if type(self.model[0].auto_model).__name__.startswith("PeftModel"):
             # This trainer cannot resume an adapter checkpoint, and shipping
             # the wrapper's class as remote code would produce a broken model.
             raise ValueError(
