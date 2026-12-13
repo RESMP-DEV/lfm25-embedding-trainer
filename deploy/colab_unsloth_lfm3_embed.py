@@ -185,7 +185,10 @@ class RetrievalEvaluator:
         from lfm25_embedding_trainer.evaluation import evaluate_retrieval
 
         report = evaluate_retrieval(_SentenceEncoder(model, self.batch_size), self.pairs_path)
-        return float_metrics(report)
+        # The report keeps its scores in a table under "metrics", beside
+        # definitions, the dataset summary and the per-source breakdown.
+        table = report.get("metrics")
+        return float_metrics(table if isinstance(table, dict) else report)
 
 
 def training_arguments(

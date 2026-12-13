@@ -99,6 +99,31 @@ def test_only_scalar_metrics_reach_the_trainer():
         "definition": {"mrr": "best rank"},
     }
     assert module.float_metrics(report) == {"queries": 2000.0, "mrr": 0.41}
+    # evaluate_retrieval returns its scores under "metrics"; one run looked for
+    # "mrr" at the top level and raised KeyError inside SequentialEvaluator.
+    wrapped = {"metric_definitions": {"mrr": "best rank"}, "metrics": report, "per_source": {}}
+    assert module.float_metrics(wrapped["metrics"])["mrr"] == 0.41
+
+
+def test_the_evaluator_reads_the_metrics_table(monkeypatch):
+    module = recipe()
+    sent = {}
+
+    def fake_retrieval(encoder, pairs_path):
+        sent["shapes"] = [encoder.encode(["a"], prompt_name="query").shape]
+        return {"metrics": {"mrr": 0.5, "recall_at_10": 0.9, "ok": True}, "per_source": {"s": 1}}
+
+    class FakeModel:
+        def encode(self, texts, prompt_name, batch_size, convert_to_numpy, show_progress_bar):
+            return [[0.1, 0.2] for _ in texts]
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "lfm25_embedding_trainer.evaluation",
+        type("E", (), {"evaluate_retrieval": fake_retrieval}),
+    )
+    evaluator = module.RetrievalEvaluator(pathlib.Path("dev.jsonl"), 4)
+    assert evaluator(FakeModel()) == {"mrr": 0.5, "recall_at_10": 0.9}
 
 
 def test_the_recipe_keeps_the_pinned_stack_and_uses_the_trainer_for_logging_and_resume():
