@@ -628,8 +628,9 @@ def test_a_transient_error_on_the_root_falls_through_to_the_old_location(monkeyp
     baseline_hub(monkeypatch, download)
     target = tmp_path / "out" / "baseline-dev.json"
     target.parent.mkdir()
+    # The root is tried, retried once, and only then is the old location read.
     assert driver().fetch_baseline("o/r", "baseline-dev.json", target) is True
-    assert tried == ["baseline-dev.json", "baseline/baseline-dev.json"]
+    assert tried == ["baseline-dev.json", "baseline-dev.json", "baseline/baseline-dev.json"]
 
 
 def test_publication_uploads_only_what_this_run_produced():

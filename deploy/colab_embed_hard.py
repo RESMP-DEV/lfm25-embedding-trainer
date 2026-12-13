@@ -286,7 +286,7 @@ def fetch_baseline(resume_repo: str, name: str, target: pathlib.Path) -> bool:
 
     last: Exception | None = None
     for path_in_repo in (name, f"baseline/{name}"):
-        for attempt in range(2):
+        for _attempt in range(2):
             try:
                 fetched = hf_hub_download(resume_repo, path_in_repo, repo_type="model")
             except (EntryNotFoundError, RepositoryNotFoundError) as exc:
